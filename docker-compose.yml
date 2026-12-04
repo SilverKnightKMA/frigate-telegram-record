@@ -48,7 +48,7 @@ services:
       - LOOKBACK_HOURS=${LOOKBACK_HOURS:-168}
       - MAX_BACKFILL_SLOTS=12           # safety: at most 12 missing slots per camera per cycle (newest first)
       - BACKFILL_MAX_AGE_HOURS=48       # never try to back-fill gaps older than 2 days
-      - MAX_CONCURRENT_TASKS=5
+      - MAX_CONCURRENT_TASKS=3           # each clip lives in RAM (shm) while uploading: ~3 × 110 MB + timelapse parts
       - WEB_PORT=8080
       - WEB_TOKEN=${WEB_TOKEN:-}        # set to protect the dashboard (login via http://host:8888/login?token=...)
       - DEBUG=false
