@@ -20,13 +20,18 @@ verify_system_dependencies() {
         fi
     done
 
-    # [Ops] GPU Driver Validation
-    # Purpose: Verify VAAPI hardware acceleration path is accessible to prevent 
-    # 'Invalid Argument' errors during rendering.
-    if [[ "$TIMELAPSE_CODEC" == *"vaapi"* ]]; then
-        log_debug "Validating VAAPI status on $VAAPI_DEVICE..."
-        if ! vainfo --display drm --device "$VAAPI_DEVICE" > /dev/null 2>&1; then
-            log "WARNING: VAAPI hardware acceleration is not responding on $VAAPI_DEVICE."
+    # [Ops] Hardware encoder detection for timelapse rendering (see detect_hw_encoder below)
+    # Purpose: the timelapse pipeline only runs with a working HW encoder (VAAPI or NVENC) unless
+    # TIMELAPSE_ALLOW_CPU=true. Detection happens once at start and is re-run by the daemon loop.
+    case "$MODE" in
+        timelapse|test_timelapse|all) detect_hw_encoder ;;
+    esac
+
+    # [Ops] Web dashboard runtime (only needed by the all-in-one mode)
+    if [ "$MODE" == "all" ]; then
+        if ! python3 -c "import waitress, flask, zoneinfo" >/dev/null 2>&1; then
+            log "CRITICAL: python3 with waitress/flask/zoneinfo is required for MODE=all (web dashboard)."
+            missing_deps=$((missing_deps + 1))
         fi
     fi
 
@@ -50,6 +55,86 @@ verify_system_dependencies() {
         exit 1
     fi
     log_debug "All system dependencies verified."
+}
+
+# --- Hardware encoder detection -------------------------------------------------
+# Each probe does a REAL 1-second encode (not just an encoder list lookup) because the encode
+# is where driver/API mismatches surface (e.g. NVENC API 13 binaries on a 535 driver fail here).
+_hw_test_vaapi() {
+    command -v vainfo >/dev/null 2>&1 || return 1
+    [ -e "$VAAPI_DEVICE" ] || return 1
+    vainfo --display drm --device "$VAAPI_DEVICE" 2>/dev/null | grep -q "VAEntrypointEncSlice" || return 1
+    ffmpeg -hide_banner -encoders 2>/dev/null | grep -q " h264_vaapi" || return 1
+    timeout 30 ffmpeg -hide_banner -loglevel error -init_hw_device vaapi=intel:"$VAAPI_DEVICE" -filter_hw_device intel \
+        -f lavfi -i testsrc=size=640x360:rate=5 -t 1 -vf "format=nv12,hwupload" -c:v h264_vaapi -f null - >/dev/null 2>&1
+}
+
+# NVDEC round trip: encode 1 s with NVENC, decode it with h264_cuvid. Many vGPU profiles (GRID P4-4Q)
+# expose NVENC but no NVDEC (cuvidCreateDecoder -> CUDA_ERROR_NOT_SUPPORTED), so this is optional.
+_hw_test_nvdec() {
+    local bin="$1"
+    local d
+    d=$(mktemp -d 2>/dev/null) || return 1
+    timeout 30 "$bin" -hide_banner -loglevel error -f lavfi -i testsrc=size=640x360:rate=5 -t 1 -c:v h264_nvenc -y "$d/t.mp4" >/dev/null 2>&1 \
+        && timeout 30 "$bin" -hide_banner -loglevel error -c:v h264_cuvid -i "$d/t.mp4" -f null - >/dev/null 2>&1
+    local rc=$?
+    rm -rf "$d"
+    return $rc
+}
+
+# Requires NVENC; resolves NVENC_DECODE (cuvid | cuda | seek | keyframe). "auto" uses NVDEC (cuvid) when it
+# works and falls back to the frame-grab render (seek) otherwise - the only fast option without NVDEC.
+_hw_test_nvenc() {
+    local bin="${FFMPEG_NVENC_BIN:-/usr/local/bin/ffmpeg-nvenc}"
+    [ -x "$bin" ] || return 1
+    ls /dev/nvidia* >/dev/null 2>&1 || return 1
+    "$bin" -hide_banner -encoders 2>/dev/null | grep -q " h264_nvenc" || return 1
+    # Real encode: driver / NVENC API mismatches (e.g. API 13 binary on a 535 driver) only surface here
+    timeout 30 "$bin" -hide_banner -loglevel error -f lavfi -i testsrc=size=640x360:rate=5 -t 1 -c:v h264_nvenc -f null - >/dev/null 2>&1 || return 1
+    local want="${NVENC_DECODE:-auto}"
+    case "$want" in seek|cpu|keyframe) NVENC_DECODE="$want"; return 0 ;; esac
+    if "$bin" -hide_banner -decoders 2>/dev/null | grep -q " h264_cuvid" && _hw_test_nvdec "$bin"; then
+        NVENC_DECODE="cuvid"
+        return 0
+    fi
+    log "INFO: NVDEC (cuvid) not usable on this GPU - grabbing 1 keyframe per output frame and encoding with NVENC (NVENC_DECODE=seek)."
+    NVENC_DECODE="seek"
+    return 0
+}
+
+# Selects the encoder for timelapse rendering according to TIMELAPSE_CODEC (auto|vaapi|nvenc|cpu).
+# Sets globals: TIMELAPSE_HW (vaapi|nvenc|cpu|none) and TIMELAPSE_FFMPEG_BIN.
+detect_hw_encoder() {
+    local want="${TIMELAPSE_CODEC:-auto}"
+    TIMELAPSE_HW="none"
+    TIMELAPSE_FFMPEG_BIN="ffmpeg"
+    case "$want" in
+        h264_vaapi|vaapi)
+            if _hw_test_vaapi; then TIMELAPSE_HW="vaapi"
+            else log "WARNING: TIMELAPSE_CODEC=$want requested but VAAPI is not usable on $VAAPI_DEVICE."; fi ;;
+        h264_nvenc|nvenc)
+            if _hw_test_nvenc; then TIMELAPSE_HW="nvenc"; TIMELAPSE_FFMPEG_BIN="$FFMPEG_NVENC_BIN"
+            else log "WARNING: TIMELAPSE_CODEC=$want requested but NVENC is not usable ($FFMPEG_NVENC_BIN)."; fi ;;
+        libx264|cpu)
+            TIMELAPSE_HW="cpu" ;;
+        auto)
+            if _hw_test_vaapi; then TIMELAPSE_HW="vaapi"
+            elif _hw_test_nvenc; then TIMELAPSE_HW="nvenc"; TIMELAPSE_FFMPEG_BIN="$FFMPEG_NVENC_BIN"
+            fi ;;
+        *)
+            log "WARNING: Unknown TIMELAPSE_CODEC '$want' (expected auto|h264_vaapi|h264_nvenc|libx264)." ;;
+    esac
+    # Explicit opt-in for CPU rendering; never silently fall back to CPU
+    if [ "$TIMELAPSE_HW" == "none" ] && is_true "${TIMELAPSE_ALLOW_CPU:-false}"; then
+        TIMELAPSE_HW="cpu"
+    fi
+    case "$TIMELAPSE_HW" in
+        vaapi) log "🎨 Timelapse encoder: VAAPI ($VAAPI_DEVICE)" ;;
+        nvenc) log "🎨 Timelapse encoder: NVIDIA NVENC, decode mode=${NVENC_DECODE:-seek} ($FFMPEG_NVENC_BIN)" ;;
+        cpu)   log "🎨 Timelapse encoder: CPU libx264 (TIMELAPSE_ALLOW_CPU=true)" ;;
+        none)  log "CRITICAL: No hardware encoder available (VAAPI device '$VAAPI_DEVICE' and NVENC binary '$FFMPEG_NVENC_BIN' both unusable) and TIMELAPSE_ALLOW_CPU=false. Timelapse rendering is DISABLED." ;;
+    esac
+    return 0
 }
 
 # Calculates the total duration of available footage for a given time range
@@ -85,18 +170,21 @@ calculate_vod_source_duration() {
         local http_code=$(curl -s -o "$playlist_file" -w "%{http_code}" "$vod_url")
         
         if [ "$http_code" == "200" ] && [ -s "$playlist_file" ]; then
-            # Use ffprobe to check the remote URL header to confirm if a 'video' stream actually exists.
-            # Added a 5-second timeout to prevent hanging if the Frigate server is slow to respond.
-            local has_video=$(timeout 5 ffprobe -v error -select_streams v:0 -show_entries stream=codec_type -of csv=p=0 "$vod_url" 2>/dev/null | grep -ic "video")
-            has_video=${has_video:-0}
+            # Sum up EXTINF values first (the playlist itself proves recordings exist)
+            local chunk_duration=$(grep -o "#EXTINF:[0-9.]*" "$playlist_file" 2>/dev/null | awk -F: '{sum+=$2} END {print int(sum)}')
+            chunk_duration=${chunk_duration:-0}
             
-            if [ "$has_video" -eq 0 ]; then
+            # Confirm a video stream with ffprobe (5 s timeout) to exclude audio-only junk. A timeout/error under
+            # load must NOT discard real recordings: only a successful probe that reports no video excludes them.
+            local probe_out probe_rc=0
+            probe_out=$(timeout 5 ffprobe -v error -select_streams v:0 -show_entries stream=codec_type -of csv=p=0 "$vod_url" 2>/dev/null) || probe_rc=$?
+            if [ "$probe_rc" -eq 0 ] && ! printf '%s' "$probe_out" | grep -qi "video"; then
                 log_debug "[$camera_name] Chunk $count has a playlist but NO VIDEO stream (Audio-only). Skipping duration calculation."
                 # Intentionally not adding to chunk_duration to exclude audio-only junk data
-            else
-                # Sum up EXTINF values to get accurate seconds for this chunk
-                local chunk_duration=$(grep -o "#EXTINF:[0-9.]*" "$playlist_file" 2>/dev/null | awk -F: '{sum+=$2} END {print int(sum)}')
-                chunk_duration=${chunk_duration:-0}
+            elif [ "$chunk_duration" -gt 0 ]; then
+                if [ "$probe_rc" -ne 0 ]; then
+                    log_debug "[$camera_name] Chunk $count: ffprobe unavailable (rc=$probe_rc) - trusting playlist durations."
+                fi
                 total_duration=$((total_duration + chunk_duration))
                 # [Debug] Log progress of duration accumulation
                 log_debug "[$camera_name] Chunk $count Duration: ${chunk_duration}s (Total: ${total_duration}s)"
@@ -168,7 +256,15 @@ check_source_gatekeeper() {
                 log "[$src] [$mode] Gatekeeper: No source data (Est: 0s). Sending first-time alert."
                 # Set global variables for caller to use (export gatekeeper failure info)
                 _gatekeeper_fail="true"
-                _gatekeeper_reason="No Recording Data Available (VOD: 0s)"
+                # distinguish "Frigate unreachable" (curl 000) from "nothing recorded" (HTTP 200 but empty VOD)
+                local vod_http
+                vod_http=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "${FRIGATE_HOST}/api/version" 2>/dev/null)
+                [ -z "$vod_http" ] && vod_http=000
+                if [ "$vod_http" == "000" ]; then
+                    _gatekeeper_reason="Frigate Unreachable (HTTP 000 - VOD check could not connect)"
+                else
+                    _gatekeeper_reason="No Recording Data Available (VOD: 0s, Frigate HTTP $vod_http)"
+                fi
                 _gatekeeper_prev_alert_sent=$prev_alert_sent
                 return 1
             else
@@ -192,8 +288,23 @@ check_source_gatekeeper() {
     # Use estimated_output instead of vod_duration
     # Advanced pipeline loop prevention based on previous failure type
     local prev_type_uc=$(echo "${prev_fail_type:-}" | tr '[:lower:]' '[:upper:]')
-    if [ "$prev_type_uc" == "TELEGRAM" ]; then
-        log_debug "[$src] Gatekeeper: Previous fail_type=TELEGRAM, forcing retry."
+    if [ "$prev_type_uc" == "TOO_LARGE" ]; then
+        # Bot API upload limit: sending the very same file again can only fail again.
+        # Only a transcode fallback (TELEGRAM_TRANSCODE_FALLBACK=true) justifies another attempt.
+        if is_true "${TELEGRAM_TRANSCODE_FALLBACK:-false}"; then
+            log_debug "[$src] Gatekeeper: Previous fail_type=TOO_LARGE, retrying with transcode fallback."
+        else
+            log "[$src] [$mode] Gatekeeper: TOO_LARGE (Bot API upload limit). Skipping permanently."
+            return 1
+        fi
+    elif [ "$prev_type_uc" == "TELEGRAM" ]; then
+        # Upload failures are retried every cycle (the kept file makes a retry cheap), but not forever:
+        # a permanently rejected chat/file (400/403) must not be re-uploaded for all eternity.
+        if [ "${SLOT_MAX_RETRIES:-24}" -gt 0 ] && [ "$prev_retry_count" -ge "${SLOT_MAX_RETRIES:-24}" ]; then
+            log "[$src] [$mode] Gatekeeper: TELEGRAM fail retried $prev_retry_count times (SLOT_MAX_RETRIES=$SLOT_MAX_RETRIES). Skipping permanently."
+            return 1
+        fi
+        log_debug "[$src] Gatekeeper: Previous fail_type=TELEGRAM, forcing retry (attempt $((prev_retry_count + 1)))."
     elif [ "$prev_type_uc" == "DURATION" ]; then
         # Data problem: if estimated output hasn't increased, skip permanently
         if [ "$estimated_output" -le "$prev_fail_duration" ]; then

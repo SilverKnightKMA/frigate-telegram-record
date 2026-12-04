@@ -3,34 +3,74 @@
 # ==============================================================================
 # PIPELINE MODULE
 # Purpose: Orchestrates the download/rendering, validation, and sending process.
+#
+# Encoder abstraction (timelapse)
+#  TIMELAPSE_HW is resolved once by detect_hw_encoder (05-core.sh):
+#    vaapi → ffmpeg (libva)           : -hwaccel vaapi + scale_vaapi + h264_vaapi
+#    nvenc → FFMPEG_NVENC_BIN          : h264_nvenc; decode = CPU keyframes (default) | cuvid | cuda (NVDEC_DECODE)
+#    cpu   → Alpine ffmpeg        : libx264 (only when TIMELAPSE_ALLOW_CPU=true)
+#  Rendered clips whose Telegram upload fails are KEPT on disk (KEEP_FAILED_DIR) so the next
+#  retry only re-uploads instead of re-downloading / re-rendering.
 # ==============================================================================
 
-# Downloads clip from Frigate API with padding
-# Returns: HTTP status code
+# Downloads clip from Frigate API with padding. Prints the HTTP status code (408 = timeout, 000 = network error)
 download_clip() {
     local src="$1"
     local start_ts="$2"
     local end_ts="$3"
     local filepath="$4"
-    
+
     local dl_start_ts=$(( start_ts - PADDING_SEC ))
     local dl_end_ts=$(( end_ts + PADDING_SEC ))
     local url="${FRIGATE_HOST}/api/${src}/start/${dl_start_ts}/end/${dl_end_ts}/clip.mp4"
-    
+
     log_debug "[$src] Downloading clip from: $url"
     log_debug "[$src] Saving to: $filepath"
-    
+
     # [Ops] Process Priority & Network Timeout
     # Purpose: Use 'nice' to prevent download I/O from blocking main system threads.
-    local http_code=$(nice -n 10 curl -s -L --max-time 600 -o "$filepath" --write-out "%{http_code}" "$url")
-    
-    # Check if curl timed out (exit code 28)
-    if [ $? -eq 28 ]; then
-        log "[$src] ⚠️ Download timed out after 600s"
-        echo "408" # Return Request Timeout code explicitly
+    # NOTE: declare first, assign separately. `local http_code=$(curl …)` would hide curl's exit code.
+    local http_code curl_exit
+    http_code=$(nice -n 10 curl -s -L --connect-timeout "${TELEGRAM_CONNECT_TIMEOUT:-20}" --max-time "${DOWNLOAD_MAX_SEC:-600}" -o "$filepath" --write-out "%{http_code}" "$url")
+    curl_exit=$?
+
+    if [ $curl_exit -ne 0 ]; then
+        _dl_error="Curl exit $curl_exit"
+        if [ $curl_exit -eq 28 ]; then
+            log "[$src] ⚠️ Download timed out after ${DOWNLOAD_MAX_SEC:-600}s"
+            http_code="408"
+        else
+            log "[$src] ⚠️ Download network error (curl exit $curl_exit)"
+            http_code="000"
+        fi
+        rm -f "$filepath"
     else
-        echo "$http_code"
+        _dl_error=""
     fi
+    echo "$http_code"
+}
+
+# Re-encodes a smaller copy of a clip with libx264 (CPU) so it fits the Bot API upload limit.
+# Replaces $filepath in place on success. Only used when TELEGRAM_TRANSCODE_FALLBACK=true.
+transcode_for_telegram() {
+    local filepath="$1"
+    local src="$2"
+    local small="${filepath%.mp4}.small.mp4"
+    local height="${TELEGRAM_TRANSCODE_HEIGHT:-720}"
+
+    log "[$src] 🔄 Transcoding a smaller copy for the Bot API limit (libx264 CPU, height <= ${height}px)..."
+    nice -n 10 timeout "${TELEGRAM_TRANSCODE_MAX_SEC:-1800}" ffmpeg -y -v error -i "$filepath" \
+        -vf "scale=-2:'min(${height},ih)'" -c:v libx264 -preset veryfast -crf "${TELEGRAM_TRANSCODE_CRF:-28}" \
+        -an -movflags +faststart "$small" >> "$TEMP_DIR/transcode_${src}.log" 2>&1
+    local rc=$?
+    if [ $rc -eq 0 ] && [ -s "$small" ]; then
+        mv -f "$small" "$filepath"
+        log "[$src] 🔄 Transcoded copy: $(stat -c%s "$filepath") bytes"
+        return 0
+    fi
+    rm -f "$small"
+    log "[$src] Transcode failed (rc=$rc): $(tail -n 2 "$TEMP_DIR/transcode_${src}.log" 2>/dev/null | tr '\n' ' ')"
+    return 1
 }
 
 execute_clip_pipeline() {
@@ -44,6 +84,7 @@ execute_clip_pipeline() {
 
     # [Dashboard Update] Start timer for performance tracking
     local pipe_start=$(date +%s)
+    _pipe_did_work=0
 
     log_debug "[$src] execute_clip_pipeline START: $(date -d @$start_ts '+%Y-%m-%d %H:%M') - $(date -d @$end_ts '+%H:%M')"
 
@@ -52,7 +93,7 @@ execute_clip_pipeline() {
     _gatekeeper_fail="false"
     _gatekeeper_reason=""
     _gatekeeper_prev_alert_sent=1
-    
+
     if ! check_source_gatekeeper "$src" "$start_ts" "$end_ts" "record"; then
         # [FIX] If gatekeeper blocked but needs first-time alert, send it
         if [ "$_gatekeeper_fail" == "true" ] && [ "$_gatekeeper_prev_alert_sent" -eq 0 ]; then
@@ -68,49 +109,66 @@ execute_clip_pipeline() {
     local end_file=$(date -d @$end_ts '+%H%M')
     local filename="${src}_${date_file}_${start_file}_${end_file}_${run_mode}.mp4"
     local filepath="$TEMP_DIR/$filename"
+    local kept_file="$KEEP_FAILED_DIR/$filename"
     local display_date=$(date -d @$start_ts '+%Y-%m-%d')
     local display_start=$(date -d @$start_ts '+%H:%M')
     local display_end=$(date -d @$end_ts '+%H:%M')
     local expected_duration=$(( end_ts - start_ts ))
+    local cam_html
+    cam_html=$(html_escape "$cam_name")
 
     local dl_start_ts=$(( start_ts - PADDING_SEC ))
     local dl_end_ts=$(( end_ts + PADDING_SEC ))
     local url="${FRIGATE_HOST}/api/${src}/start/${dl_start_ts}/end/${dl_end_ts}/clip.mp4"
 
-    # === OPTIMIZATION: Check Remote Size Before Download ===
-    # Attempt to get Content-Length via HEAD request. Added -L to follow redirects.
-    # [Ops] Added Timeout to HEAD request
-    local header_dump=$(curl -sI -L --max-time 10 "$url")
-    local remote_size=$(echo "$header_dump" | grep -i "Content-Length" | awk '{print $2}' | tr -d '\r')
-    local header_status=$(echo "$header_dump" | head -n 1 | awk '{print $2}')
-
-    # Check validity
-    if [[ "$remote_size" =~ ^[0-9]+$ ]] && [ "$remote_size" -gt 0 ]; then
-        # Retrieve the maximum filesize recorded in DB for this slot
-        local db_max_size=$(sqlite3 "$DB_FILE" "SELECT MAX(filesize) FROM events WHERE camera='$src' AND start_ts=$start_ts AND end_ts=$end_ts;")
-        db_max_size=${db_max_size:-0}
-
-        if [ "$remote_size" -le "$db_max_size" ]; then
-            log "[$src] ⏭️ Skipping Download: Remote size ($remote_size bytes) <= DB record ($db_max_size bytes)."
-            return
-        else
-            log_debug "[$src] Remote size ($remote_size) > DB record ($db_max_size). Proceeding with download."
-        fi
-    else
-        # Reason analysis for log
-        if [ "$header_status" != "200" ] && [ -n "$header_status" ]; then
-            log_debug "[$src] Pre-check skipped: HTTP Status $header_status"
-        else
-            log_debug "[$src] Pre-check skipped: Server using Chunked Encoding (No Content-Length)."
-        fi
+    # 2b. RE-USE A KEPT FILE from a previous failed upload (no re-download needed)
+    local http_code="200"
+    local reused_kept=0
+    if [ -s "$kept_file" ]; then
+        log "[$src] ♻️ Re-using kept file from previous failed upload ($(stat -c%s "$kept_file") bytes)"
+        nice -n 10 mv "$kept_file" "$filepath"
+        reused_kept=1
     fi
-    # =======================================================
 
-    log_debug "[$src] File path: $filepath"
+    if [ $reused_kept -eq 0 ]; then
+        # === OPTIMIZATION: Check Remote Size Before Download ===
+        # Attempt to get Content-Length via HEAD request. Added -L to follow redirects.
+        # [Ops] Added Timeout to HEAD request
+        local header_dump=$(curl -sI -L --connect-timeout 10 --max-time 10 "$url")
+        local remote_size=$(echo "$header_dump" | grep -i "Content-Length" | awk '{print $2}' | tr -d '\r')
+        local header_status=$(echo "$header_dump" | head -n 1 | awk '{print $2}')
 
-    # 3. GENERATE VIDEO (Download)
-    local http_code=$(download_clip "$src" "$start_ts" "$end_ts" "$filepath")
-    
+        # Check validity
+        if [[ "$remote_size" =~ ^[0-9]+$ ]] && [ "$remote_size" -gt 0 ]; then
+            # Retrieve the maximum filesize recorded in DB for this slot
+            local db_max_size=$(sqlite3 "$DB_FILE" "SELECT MAX(filesize) FROM events WHERE camera='$src' AND start_ts=$start_ts AND end_ts=$end_ts;")
+            db_max_size=${db_max_size:-0}
+
+            if [ "$remote_size" -le "$db_max_size" ]; then
+                log "[$src] ⏭️ Skipping Download: Remote size ($remote_size bytes) <= DB record ($db_max_size bytes)."
+                return
+            else
+                log_debug "[$src] Remote size ($remote_size) > DB record ($db_max_size). Proceeding with download."
+            fi
+        else
+            # Reason analysis for log
+            if [ "$header_status" != "200" ] && [ -n "$header_status" ]; then
+                log_debug "[$src] Pre-check skipped: HTTP Status $header_status"
+            else
+                log_debug "[$src] Pre-check skipped: Server using Chunked Encoding (No Content-Length)."
+            fi
+        fi
+        # =======================================================
+
+        log_debug "[$src] File path: $filepath"
+
+        # 3. GENERATE VIDEO (Download)
+        _pipe_did_work=1
+        http_code=$(download_clip "$src" "$start_ts" "$end_ts" "$filepath")
+    else
+        _pipe_did_work=1
+    fi
+
     log_debug "[$src] Download HTTP code: $http_code"
 
     # [Dashboard Update] Calc duration for later blocks
@@ -120,14 +178,14 @@ execute_clip_pipeline() {
         local current_filesize=$(stat -c%s "$filepath" 2>/dev/null || echo 0)
 
         if validate_video "$filepath"; then
-            
+
             # 4. CHECK DURATION & STATUS
             log_debug "[$src] Expected duration: ${expected_duration}s"
-            
+
             check_duration_and_status "$src" "$filepath" "$expected_duration" "$start_ts" "$end_ts"
-            
+
             log_debug "[$src] Status: $_status, actual: $_actual, formatted: ${_fmt_actual}/${_fmt_expected} (${_percent}%)"
-            
+
             if [ "$_status" == "skip" ]; then
                 # [FIX] If duration=0, still trigger alert for first-time notification
                 if [ "$_actual" -eq 0 ]; then
@@ -146,8 +204,8 @@ execute_clip_pipeline() {
             local event_id=$(sqlite3 -cmd ".timeout $DB_TIMEOUT_MS" "$DB_FILE" "$insert_sql")
             event_id=${event_id:-0}
 
-            # 5. SEND TELEGRAM (include EventID in caption)
-            local caption="📷 <b>$cam_name</b>
+            # 5. SEND TELEGRAM (include EventID in caption)  [cam_name is HTML-escaped: parse_mode=HTML]
+            local caption="📷 <b>${cam_html}</b>
 📅 $display_date
 ⏰ ${display_start} - ${display_end}
 ⏳ Duration: ${_fmt_actual} / ${_fmt_expected} (${_percent}%)
@@ -155,14 +213,25 @@ execute_clip_pipeline() {
 
             log_debug "[$src] Caption prepared (EventID=${event_id}), sending to Telegram..."
 
+            local send_ok=0
             if send_telegram_video "$filepath" "$chat_id" "$tid" "$caption" "$src"; then
+                send_ok=1
+            elif [ "${_telegram_fail_type:-}" == "TOO_LARGE" ] && is_true "${TELEGRAM_TRANSCODE_FALLBACK:-false}"; then
+                # Optional: one smaller re-encode (CPU) when the file exceeds the Bot API limit
+                if transcode_for_telegram "$filepath" "$src"; then
+                    current_filesize=$(stat -c%s "$filepath" 2>/dev/null || echo 0)
+                    if send_telegram_video "$filepath" "$chat_id" "$tid" "$caption" "$src"; then send_ok=1; fi
+                fi
+            fi
+
+            if [ $send_ok -eq 1 ]; then
                 log_debug "[$src] Video sent successfully, msg_id: $SENT_VIDEO_MSG_ID"
-                
+
                 # Recalculate duration after send
                 pipe_duration=$(( $(date +%s) - pipe_start ))
 
                 if [ "$run_mode" == "record" ]; then
-                    
+
                     # 5a. FAILURE HANDLING (Partial)
                     if [ "$_status" == "partial" ]; then
                         # Update placeholder to FAILED with DURATION
@@ -186,14 +255,22 @@ execute_clip_pipeline() {
                 else
                     log "[$src] Sent (Test Mode)."
                 fi
+                rm -f "$filepath"
             else
                 pipe_duration=$(( $(date +%s) - pipe_start ))
-                # Update placeholder to FAILED with TELEGRAM
-                local fail_msg_b64=$(echo "Failed to send Video" | base64 -w 0)
+                # Update placeholder to FAILED with the precise upload failure type
+                local fail_type="${_telegram_fail_type:-TELEGRAM}"
+                local fail_reason="Failed to send Video"
+                if [ -n "${_telegram_error:-}" ]; then fail_reason="Failed to send Video: ${_telegram_error}"; fi
+                local fail_msg_b64=$(echo "$fail_reason" | base64 -w 0)
                 if [ -n "${event_id:-}" ] && [ "$event_id" -ne 0 ]; then
-                    db_exec "UPDATE events SET status='FAILED', fail_type='TELEGRAM', message='$fail_msg_b64', duration=$_actual, filesize=$current_filesize, process_sec=$pipe_duration, alert_sent=0 WHERE id=$event_id;"
+                    db_exec "UPDATE events SET status='FAILED', fail_type='$fail_type', message='$fail_msg_b64', duration=$_actual, filesize=$current_filesize, process_sec=$pipe_duration, alert_sent=0 WHERE id=$event_id;"
                 fi
-                trigger_failure_alert "$src" "$start_ts" "$end_ts" "TELEGRAM" "Failed to send Video" "$run_mode" "$_actual" "$current_filesize" "$pipe_duration"
+                # Keep the validated clip for the next cycle: retry = upload only
+                if is_true "${KEEP_FAILED_ON_UPLOAD_FAIL:-true}"; then
+                    nice -n 10 mv "$filepath" "$kept_file" 2>/dev/null && log "[$src] 💾 Clip kept for retry: $kept_file"
+                fi
+                trigger_failure_alert "$src" "$start_ts" "$end_ts" "$fail_type" "$fail_reason" "$run_mode" "$_actual" "$current_filesize" "$pipe_duration"
             fi
         else
             pipe_duration=$(( $(date +%s) - pipe_start ))
@@ -203,15 +280,169 @@ execute_clip_pipeline() {
         trigger_failure_alert "$src" "$start_ts" "$end_ts" "DOWNLOAD" "Frigate 404 (Video Not Found)" "$run_mode" "0" "0" "$pipe_duration"
     elif [ "$http_code" == "408" ]; then
         trigger_failure_alert "$src" "$start_ts" "$end_ts" "DOWNLOAD" "Timeout (Frigate Slow/Down)" "$run_mode" "0" "0" "$pipe_duration"
+    elif [ "$http_code" == "000" ]; then
+        trigger_failure_alert "$src" "$start_ts" "$end_ts" "DOWNLOAD" "Network Error reaching Frigate (${_dl_error:-curl})" "$run_mode" "0" "0" "$pipe_duration"
     else
         trigger_failure_alert "$src" "$start_ts" "$end_ts" "DOWNLOAD" "HTTP Error $http_code" "$run_mode" "0" "0" "$pipe_duration"
     fi
-    
+
     rm -f "$filepath"
 }
 
-# Generates timelapse using VAAPI hardware acceleration by concatenating HLS chunks
-# Features: Dynamic Resolution, Segment parsing, Chunking, Auto-Resume & Smart Jump
+# --- Timelapse rendering ---------------------------------------------------------
+
+# Picks the CUVID decoder matching the source stream codec (hevc → hevc_cuvid, h264 → h264_cuvid)
+_pick_cuvid_decoder() {
+    local url="$1"
+    local codec
+    codec=$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of csv=p=0 "$url" 2>/dev/null | head -n 1 | tr -d '\r\n')
+    case "$codec" in
+        h264) echo "h264_cuvid" ;;
+        hevc|*) echo "hevc_cuvid" ;;
+    esac
+}
+
+# Frame-grab render for GPUs with NVENC but no NVDEC (e.g. GRID P4-4Q vGPUs). Decoding a whole chunk on the
+# CPU costs ~0.3 s per 4MP HEVC IDR (GOP 2 s → ~90 min per 6 h block), so instead only the HLS segment holding
+# each output frame is downloaded and its FIRST IDR decoded (≈0.5 s/frame → ≈10 min per 6 h block), piping raw
+# frames into ONE NVENC encoder. Output is exact CFR: frame k = source time k*speed/fps (no GOP jitter).
+# Missing recordings repeat the previous frame (keeps the timing). Globals: _seek_ok, _seek_missing.
+render_chunk_seek() {
+    local url="$1" out="$2" w="$3" h="$4" dur="$5"
+    local bin="$FFMPEG_NVENC_BIN" base="${url%/index.m3u8}"
+    local fps="$TIMELAPSE_FPS" speed="$TIMELAPSE_SPEED"
+    local frame_bytes=$(( w * h * 3 / 2 ))
+    local nframes=$(( dur * fps / speed ))
+    local dir
+    dir=$(mktemp -d "${TEMP_DIR:?}/seek.XXXXXX") || return 1
+    _seek_ok=0; _seek_missing=0
+    if ! curl -fsS --max-time 60 -o "$dir/p.m3u8" "$url"; then
+        _gen_error="Playlist fetch failed (HTTP)"; rm -rf "$dir"; return 1
+    fi
+    local init
+    init=$(sed -n 's/.*#EXT-X-MAP:URI="\([^"]*\)".*/\1/p' "$dir/p.m3u8")
+    if [ -z "$init" ] || ! curl -fsS --max-time 60 -o "$dir/init.mp4" "$base/$init"; then
+        _gen_error="Init segment missing (no recordings in this window?)"; rm -rf "$dir"; return 1
+    fi
+    # segment index: "<start_sec> <name>" from the cumulative EXTINF durations
+    awk '/^#EXTINF:/ {sub(/^#EXTINF:/, ""); sub(/,.*/, ""); d = $0 + 0; t0 = s; s += d; next}
+         /^[^#]/ {printf "%.3f %s\n", t0, $0}' "$dir/p.m3u8" > "$dir/idx.txt"
+    log_debug "[seek] $(wc -l < "$dir/idx.txt") HLS segments, grabbing $nframes frames (${w}x${h}, 1 per $(( speed / fps ))s of source)"
+
+    local fifo="$dir/fifo"
+    mkfifo "$fifo"
+    nice -n 10 "$bin" -hide_banner -loglevel error -y -f rawvideo -pix_fmt nv12 -s "${w}x${h}" -r "$fps" -i "$fifo" \
+        -c:v h264_nvenc -preset "${NVENC_PRESET:-p4}" -tune hq -rc constqp -qp "$TIMELAPSE_QUALITY" -bf 0 -g $(( fps * 2 )) \
+        -an "$out" &
+    local enc_pid=$!
+    exec 7>"$fifo" || { rm -rf "$dir"; return 1; }
+    local k t seg n="" last=""
+    for ((k = 0; k < nframes; k++)); do
+        [ $(( k % 30 )) -eq 0 ] && touch_heartbeat
+        t=$(awk -v k="$k" -v sp="$speed" -v f="$fps" 'BEGIN {printf "%.3f", k * sp / f}')
+        seg=$(awk -v t="$t" '$1 <= t { n = $2; next } { exit } END { print n }' "$dir/idx.txt")
+        n=0
+        if [ -n "$seg" ] && curl -fsS --max-time 60 -o "$dir/seg.m4s" "$base/$seg" 2>/dev/null; then
+            cat "$dir/init.mp4" "$dir/seg.m4s" > "$dir/s.mp4"
+            timeout 60 "$bin" -hide_banner -loglevel error -skip_frame nokey -i "$dir/s.mp4" -frames:v 1 \
+                -vf "scale=${w}:${h}" -f rawvideo -pix_fmt nv12 -y "$dir/frame.raw" >/dev/null 2>&1
+            n=$(stat -c %s "$dir/frame.raw" 2>/dev/null || echo 0)
+            [ "$n" -ne "$frame_bytes" ] && n=0
+        fi
+        if [ "$n" -eq "$frame_bytes" ]; then
+            cat "$dir/frame.raw" >&7; last="$dir/frame.raw"; _seek_ok=$((_seek_ok + 1))
+        elif [ -n "$last" ]; then
+            cat "$last" >&7; _seek_missing=$((_seek_missing + 1))
+        else
+            _seek_missing=$((_seek_missing + 1))     # nothing recorded yet at the start of the chunk
+        fi
+    done
+    exec 7>&-
+    local rc=0
+    wait "$enc_pid" || rc=$?
+    rm -rf "$dir"
+    log_debug "[seek] frames grabbed=$_seek_ok repeated(gaps)=$_seek_missing encoder_rc=$rc"
+    [ "$rc" -eq 0 ] && [ "$_seek_ok" -gt 0 ]
+}
+
+# Builds the ffmpeg argument list for ONE chunk render according to TIMELAPSE_HW.
+# Result is stored in the global array RENDER_ARGS. Input-specific options (reconnect, genpts) are shared.
+build_render_args() {
+    local url="$1"
+    local out="$2"
+    local w="$3"
+    local h="$4"
+    local speed="$TIMELAPSE_SPEED"
+    local fmt="${TIMELAPSE_PIXEL_FORMAT:-nv12}"
+
+    local input_opts=(
+        -analyzeduration 30M -probesize 30M
+        -err_detect ignore_err
+        -fflags +genpts+discardcorrupt
+        -reconnect 1 -reconnect_at_eof 1 -reconnect_streamed 1 -reconnect_delay_max 5
+    )
+
+    RENDER_ARGS=()
+    case "$TIMELAPSE_HW" in
+        vaapi)
+            RENDER_ARGS=(
+                "${input_opts[@]}"
+                -init_hw_device vaapi=intel:"$VAAPI_DEVICE"
+                -hwaccel vaapi -hwaccel_device intel -hwaccel_output_format vaapi
+                -filter_hw_device intel
+                -i "$url"
+                -vf "setpts=PTS/$speed,scale_vaapi=w=${w}:h=${h}:format=$fmt"
+                -r "$TIMELAPSE_FPS"
+                -c:v h264_vaapi -qp "$TIMELAPSE_QUALITY"
+                -an "$out"
+            )
+            ;;
+        nvenc)
+            # setpts only rewrites timestamps, so the frames are handed to NVENC untouched.
+            # -fps_mode cfr makes the output a true TIMELAPSE_FPS stream (frames closer than 1/fps are
+            # dropped), so the speed is exact regardless of the camera GOP length.
+            local enc=(
+                -r "$TIMELAPSE_FPS" -fps_mode cfr
+                -c:v h264_nvenc -preset "${NVENC_PRESET:-p4}" -tune hq -rc constqp -qp "$TIMELAPSE_QUALITY" -bf 0
+                -g $(( TIMELAPSE_FPS * 2 ))
+                -an "$out"
+            )
+            case "${NVENC_DECODE:-seek}" in
+                cuvid)
+                    # cuvid decoder: GPU decode + GPU resize (-resize); needs NVDEC (absent on many vGPU profiles)
+                    RENDER_ARGS=("${input_opts[@]}" -c:v "$(_pick_cuvid_decoder "$url")" -resize "${w}x${h}" -i "$url" \
+                        -vf "setpts=PTS/$speed" "${enc[@]}") ;;
+                cuda)
+                    # zero-copy: CUDA frames from the NVDEC hwaccel go straight into NVENC (no resizing)
+                    RENDER_ARGS=("${input_opts[@]}" -hwaccel cuda -hwaccel_output_format cuda -i "$url" \
+                        -vf "setpts=PTS/$speed" "${enc[@]}") ;;
+                *)
+                    # single-process fallback (NVENC_DECODE=keyframe): CPU decode of keyframes only, one ffmpeg
+                    # for the whole chunk (≈5x cheaper than a full decode, but still ~0.3 s per IDR at GOP 2 s).
+                    # The default for GPUs without NVDEC is the frame-grab render (render_chunk_seek).
+                    RENDER_ARGS=("${input_opts[@]}" -skip_frame nokey -i "$url" \
+                        -vf "setpts=PTS/$speed,scale=${w}:${h}" "${enc[@]}") ;;
+            esac
+            ;;
+        cpu)
+            RENDER_ARGS=(
+                "${input_opts[@]}"
+                -i "$url"
+                -vf "setpts=PTS/$speed,scale=${w}:${h}"
+                -r "$TIMELAPSE_FPS"
+                -c:v libx264 -preset veryfast -crf "${X264_CRF:-23}"
+                -an "$out"
+            )
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+# Generates timelapse by concatenating HLS chunks rendered with the detected hardware encoder
+# Features: Dynamic Resolution, Segment parsing, Chunking, Auto-Resume & Smart Jump, Heartbeat while rendering
 # Returns: 0=success, 1=fail
 generate_timelapse_video() {
     local camera_name="$1"
@@ -221,7 +452,7 @@ generate_timelapse_video() {
 
     local job_temp_dir="${TEMP_DIR}/timelapse_${camera_name}_${start_ts}"
     mkdir -p "$job_temp_dir"
-    
+
     local concat_list="$job_temp_dir/concat_list.txt"
     local ffmpeg_log="$job_temp_dir/ffmpeg_err.log"
     local cursor=$start_ts
@@ -232,7 +463,7 @@ generate_timelapse_video() {
     _gen_error=""
     _had_crash="false"
 
-    log "[$camera_name] Processing Timelapse: $(date -d @$start_ts '+%H:%M') -> $(date -d @$end_ts '+%H:%M') (Speed: x$TIMELAPSE_SPEED)"
+    log "[$camera_name] Processing Timelapse: $(date -d @$start_ts '+%H:%M') -> $(date -d @$end_ts '+%H:%M') (Speed: x$TIMELAPSE_SPEED, Encoder: $TIMELAPSE_HW)"
 
     local init_url="${FRIGATE_HOST}/vod/${camera_name}/start/${start_ts}/end/${end_ts}/index.m3u8"
 
@@ -241,15 +472,15 @@ generate_timelapse_video() {
     local res=$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=s=x:p=0 "$init_url" 2>/dev/null | head -n 1)
 
     if [ -z "$res" ] || ! echo "$res" | grep -qE '^[0-9]+x[0-9]+$'; then
-        res="1920x1080" 
+        res="1920x1080"
     fi
     local hw_w=$(echo "$res" | cut -d'x' -f1)
     local hw_h=$(echo "$res" | cut -d'x' -f2)
-    log_debug "[$camera_name] Hardware scale template locked at: ${hw_w}x${hw_h}"
+    log_debug "[$camera_name] Scale template locked at: ${hw_w}x${hw_h}"
 
     # [Ops] 1B. MEASURE SEGMENT DURATION
     log_debug "[$camera_name] Measuring HLS segment duration..."
-    local target_dur=$(curl -s "$init_url" | grep -m1 "#EXT-X-TARGETDURATION" | cut -d':' -f2 | tr -d '\r')
+    local target_dur=$(curl -s --max-time 15 "$init_url" | grep -m1 "#EXT-X-TARGETDURATION" | cut -d':' -f2 | tr -d '\r')
     if [ -z "$target_dur" ] || ! echo "$target_dur" | grep -qE '^[0-9]+$'; then
         target_dur=10
     fi
@@ -274,48 +505,48 @@ generate_timelapse_video() {
 
         log_debug "[$camera_name] Processing chunk $count: $cursor -> $current_target"
 
-        nice -n 10 timeout 3600 ffmpeg -y -v warning \
-            -analyzeduration 30M -probesize 30M \
-            -err_detect ignore_err \
-            -fflags +genpts+discardcorrupt \
-            -init_hw_device vaapi=intel:"$VAAPI_DEVICE" \
-            -hwaccel vaapi \
-            -hwaccel_device intel \
-            -hwaccel_output_format vaapi \
-            -filter_hw_device intel \
-            -reconnect 1 -reconnect_at_eof 1 -reconnect_streamed 1 -reconnect_delay_max 5 \
-            -i "$url" \
-            -vf "setpts=PTS/$TIMELAPSE_SPEED,scale_vaapi=w=${hw_w}:h=${hw_h}:format=${TIMELAPSE_PIXEL_FORMAT:-nv12}" \
-            -r "$TIMELAPSE_FPS" \
-            -c:v "${TIMELAPSE_CODEC:-h264_vaapi}" \
-            -qp "$TIMELAPSE_QUALITY" \
-            -an \
-            "$chunk_file" >> "$ffmpeg_log" 2>&1
+        if ! build_render_args "$url" "$chunk_file" "$hw_w" "$hw_h"; then
+            _gen_error="No usable encoder (TIMELAPSE_HW=$TIMELAPSE_HW)"
+            break
+        fi
 
-        local exit_code=$?
-        
+        # Run in the background so the Docker heartbeat keeps beating during long renders
+        touch_heartbeat
+        if [ "$TIMELAPSE_HW" == "nvenc" ] && [ "${NVENC_DECODE:-seek}" == "seek" ]; then
+            # NVENC without NVDEC: frame-grab render (1 segment + 1 IDR per output frame)
+            ( render_chunk_seek "$url" "$chunk_file" "$hw_w" "$hw_h" $(( current_target - cursor )) ) >> "$ffmpeg_log" 2>&1 &
+            local ff_pid=$!
+            wait_with_heartbeat "$ff_pid"
+            local exit_code=$?
+        else
+            nice -n 10 timeout "${TIMELAPSE_CHUNK_TIMEOUT_SEC:-3600}" "$TIMELAPSE_FFMPEG_BIN" -y -v warning \
+                "${RENDER_ARGS[@]}" >> "$ffmpeg_log" 2>&1 &
+            local ff_pid=$!
+            wait_with_heartbeat "$ff_pid"
+            local exit_code=$?
+        fi
+
         local partial_dur=$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$chunk_file" 2>/dev/null || echo 0)
         partial_dur=$(printf "%.0f" "$partial_dur" 2>/dev/null || echo 0)
 
         if [ $exit_code -eq 0 ] && [ "$partial_dur" -gt 0 ]; then
             echo "file '$chunk_file'" >> "$concat_list"
-            log_debug "[$camera_name] Chunk $count reached its target smoothly."
-            cursor=$current_target 
+            log_debug "[$camera_name] Chunk $count reached its target smoothly (${partial_dur}s output)."
+            cursor=$current_target
         else
             if [ "$partial_dur" -gt 0 ]; then
                 echo "file '$chunk_file'" >> "$concat_list"
                 local processed_source=$(( partial_dur * TIMELAPSE_SPEED ))
                 log "[$camera_name] ⚠️ Crash at chunk $count. Saved ${partial_dur}s. Resuming next chunk from +${processed_source}s."
-                
                 cursor=$(( cursor + processed_source + (target_dur / 2) ))
                 _had_crash="true"
                 if [ -z "$_gen_error" ]; then _gen_error="Recovered mid-stream crash"; fi
             else
-                local shm_status=$(df -h /dev/shm | tail -1)
-                log "[$camera_name] ⚠️ Chunk $count failed immediately (Bad Segment). Smart jumping +${blind_jump_sec}s. SHM: $shm_status."
-                
+                local space_status=$(df -h "$TEMP_DIR" | tail -1)
+                log "[$camera_name] ⚠️ Chunk $count failed immediately (Bad Segment). Smart jumping +${blind_jump_sec}s. TEMP: $space_status."
                 cursor=$(( cursor + blind_jump_sec ))
                 _had_crash="true"
+                if [ -z "$_gen_error" ]; then _gen_error="Chunk failed: $(tail -n 1 "$ffmpeg_log" 2>/dev/null | cut -c1-120)"; fi
             fi
         fi
         count=$((count + 1))
@@ -324,8 +555,8 @@ generate_timelapse_video() {
     # Concatenate all processed chunks into final file
     if [ -f "$concat_list" ] && [ -s "$concat_list" ]; then
         log "[$camera_name] Concatenating timelapse parts..."
-        nice -n 10 timeout 600 ffmpeg -y -v error -f concat -safe 0 -i "$concat_list" -c copy "$output_file" >> "$ffmpeg_log" 2>&1
-        if [ $? -eq 0 ]; then 
+        nice -n 10 timeout 600 ffmpeg -y -v error -f concat -safe 0 -i "$concat_list" -c copy -movflags +faststart "$output_file" >> "$ffmpeg_log" 2>&1
+        if [ $? -eq 0 ]; then
             success=1
         else
              local log_tail=$(tail -n 2 "$ffmpeg_log" | tr '\n' ' ')
@@ -333,10 +564,11 @@ generate_timelapse_video() {
         fi
     else
          if [ -z "$_gen_error" ]; then _gen_error="All chunks failed"; fi
+         if [ -s "$ffmpeg_log" ]; then _gen_error="$_gen_error: $(tail -n 1 "$ffmpeg_log" | cut -c1-120)"; fi
     fi
 
     rm -rf "$job_temp_dir"
-    
+
     if [ $success -eq 1 ]; then return 0; else return 1; fi
 }
 
@@ -351,13 +583,20 @@ execute_timelapse_pipeline() {
 
     # [Dashboard Update] Start timer
     local pipe_start=$(date +%s)
+    _pipe_did_work=0
 
     # [LOGGING] Add detailed START log to match Record pipeline
     log_debug "[$src] execute_timelapse_pipeline START: $(date -d @$start_ts '+%Y-%m-%d %H:%M') - $(date -d @$end_ts '+%H:%M')"
 
+    # 0. HARDWARE ENCODER GATE (hardware-only by default, see TIMELAPSE_ALLOW_CPU)
+    if [ "$TIMELAPSE_HW" == "none" ]; then
+        log "[$src] ⛔ Timelapse skipped: no hardware encoder available (TIMELAPSE_ALLOW_CPU=false)."
+        return 1
+    fi
+
     # 1. SETUP & IDENTIFICATION
     local target_tid="${TIMELAPSE_THREAD_ID:-$original_tid}"
-    
+
     # DB Check #1: Prevent duplicate processing if already successful
     if [ "$run_mode" == "timelapse" ]; then
         local exists=$(db_count "SELECT count(*) FROM events WHERE camera='$src' AND start_ts=$start_ts AND end_ts=$end_ts AND type='TIMELAPSE' AND status='SUCCESS';")
@@ -370,7 +609,7 @@ execute_timelapse_pipeline() {
     _gatekeeper_fail="false"
     _gatekeeper_reason=""
     _gatekeeper_prev_alert_sent=1
-    
+
     if ! check_source_gatekeeper "$src" "$start_ts" "$end_ts" "timelapse"; then
         # [FIX] If gatekeeper blocked but needs first-time alert, send it
         if [ "$_gatekeeper_fail" == "true" ] && [ "$_gatekeeper_prev_alert_sent" -eq 0 ]; then
@@ -383,25 +622,37 @@ execute_timelapse_pipeline() {
     local date_str=$(date -d @$start_ts '+%Y%m%d_%H%M')
     local filename="timelapse_${src}_${date_str}.mp4"
     local filepath="$TEMP_DIR/$filename"
+    local kept_file="$KEEP_FAILED_DIR/$filename"
     local display_date=$(date -d @$start_ts '+%Y-%m-%d')
     local display_start=$(date -d @$start_ts '+%H:%M')
     local display_end=$(date -d @$end_ts '+%H:%M')
     local pipeline_success=0
+    local cam_html
+    cam_html=$(html_escape "$cam_name")
 
-    # 3. GENERATE VIDEO (Render)
-    # _gen_error variable is populated inside this function on failure
-    generate_timelapse_video "$src" "$start_ts" "$end_ts" "$filepath"
-    local gen_status=$?
+    # 2b. RE-USE A KEPT FILE from a previous failed upload (no re-render needed)
+    local gen_status=1
+    _pipe_did_work=1
+    if [ -s "$kept_file" ]; then
+        log "[$src] ♻️ Re-using kept timelapse from previous failed upload ($(stat -c%s "$kept_file") bytes)"
+        nice -n 10 mv "$kept_file" "$filepath"
+        gen_status=0
+    else
+        # 3. GENERATE VIDEO (Render)
+        # _gen_error variable is populated inside this function on failure
+        generate_timelapse_video "$src" "$start_ts" "$end_ts" "$filepath"
+        gen_status=$?
+    fi
 
     if [ $gen_status -eq 0 ]; then
-        
+
         local current_filesize=$(stat -c%s "$filepath" 2>/dev/null || echo 0)
 
         # 4. CHECK DURATION & STATUS
         local total_real_seconds=$(( end_ts - start_ts ))
         local speed=${TIMELAPSE_SPEED:-60}
         local expected_duration=$(( total_real_seconds / speed ))
-        
+
         check_duration_and_status "$src" "$filepath" "$expected_duration" "$start_ts" "$end_ts"
 
         if [ "$_status" == "skip" ]; then
@@ -416,28 +667,37 @@ execute_timelapse_pipeline() {
         local event_id=$(sqlite3 -cmd ".timeout $DB_TIMEOUT_MS" "$DB_FILE" "$insert_sql")
         event_id=${event_id:-0}
 
-        # 5. SEND TELEGRAM (include EventID in caption)
+        # 5. SEND TELEGRAM (include EventID in caption)  [cam_name is HTML-escaped]
         local total_hours=$(( total_real_seconds / 3600 ))
-        local caption="🎞️ <b>TIMELAPSE ($total_hours h)</b>
-📷 $cam_name
+        local caption="🎞️ <b>TIMELAPSE (${total_hours} h)</b>
+📷 ${cam_html}
 📅 $display_date
 ⏰ $display_start - $display_end
 ⏩ Speed: x$speed
 ⏳ Duration: ${_fmt_actual} / ${_fmt_expected} (${_percent}%)
 🆔 <b>EventID:</b> ${event_id}"
 
+        local send_ok=0
         if send_telegram_video "$filepath" "$chat_id" "$target_tid" "$caption" "$src"; then
-            
+            send_ok=1
+        elif [ "${_telegram_fail_type:-}" == "TOO_LARGE" ] && is_true "${TELEGRAM_TRANSCODE_FALLBACK:-false}"; then
+            if transcode_for_telegram "$filepath" "$src"; then
+                current_filesize=$(stat -c%s "$filepath" 2>/dev/null || echo 0)
+                if send_telegram_video "$filepath" "$chat_id" "$target_tid" "$caption" "$src"; then send_ok=1; fi
+            fi
+        fi
+
+        if [ $send_ok -eq 1 ]; then
             # Recalculate duration after send
             local pipe_duration=$(( $(date +%s) - pipe_start ))
 
             if [ "$run_mode" == "timelapse" ]; then
-                
+
                 # 5a. FAILURE HANDLING (Partial)
                 if [ "$_status" == "partial" ]; then
                         local final_fail_type="DURATION"
                         local final_reason="Partial Timelapse (Duration: ${_fmt_actual})"
-                        
+
                         if [ "$_had_crash" == "true" ]; then
                             final_fail_type="CRASH_PARTIAL"
                             if [ -n "${_gen_error:-}" ]; then
@@ -451,7 +711,7 @@ execute_timelapse_pipeline() {
                             local fail_msg_b64=$(echo "$final_reason" | base64 -w 0)
                             db_exec "UPDATE events SET status='FAILED', fail_type='$final_fail_type', message='$fail_msg_b64', duration=$_actual, filesize=$current_filesize, process_sec=$pipe_duration, alert_sent=0 WHERE id=$event_id;"
                         fi
-                        
+
                         trigger_failure_alert "$src" "$start_ts" "$end_ts" "$final_fail_type" "$final_reason" "$run_mode" "$_actual" "$current_filesize" "$pipe_duration"
                         pipeline_success=0
                 else
@@ -476,17 +736,25 @@ execute_timelapse_pipeline() {
                 log "[$src] Timelapse Sent (Test Mode)."
                 pipeline_success=1
             fi
+            rm -f "$filepath"
         else
             local pipe_duration=$(( $(date +%s) - pipe_start ))
-            # Update placeholder to failed with TELEGRAM fail_type
-            local fail_msg_b64=$(echo "Failed to send Timelapse" | base64 -w 0)
+            # Update placeholder to failed with the precise upload failure type
+            local fail_type="${_telegram_fail_type:-TELEGRAM}"
+            local fail_reason="Failed to send Timelapse"
+            if [ -n "${_telegram_error:-}" ]; then fail_reason="Failed to send Timelapse: ${_telegram_error}"; fi
+            local fail_msg_b64=$(echo "$fail_reason" | base64 -w 0)
             if [ -n "${event_id:-}" ] && [ "$event_id" -ne 0 ]; then
-                db_exec "UPDATE events SET status='FAILED', fail_type='TELEGRAM', message='$fail_msg_b64', filesize=$current_filesize, process_sec=$pipe_duration, alert_sent=0 WHERE id=$event_id;"
+                db_exec "UPDATE events SET status='FAILED', fail_type='$fail_type', message='$fail_msg_b64', filesize=$current_filesize, process_sec=$pipe_duration, alert_sent=0 WHERE id=$event_id;"
             fi
-            trigger_failure_alert "$src" "$start_ts" "$end_ts" "TELEGRAM" "Failed to send Timelapse" "$run_mode" "$_actual" "$current_filesize" "$pipe_duration"
+            # Keep the rendered timelapse for the next cycle: retry = upload only
+            if is_true "${KEEP_FAILED_ON_UPLOAD_FAIL:-true}"; then
+                nice -n 10 mv "$filepath" "$kept_file" 2>/dev/null && log "[$src] 💾 Timelapse kept for retry: $kept_file"
+            fi
+            trigger_failure_alert "$src" "$start_ts" "$end_ts" "$fail_type" "$fail_reason" "$run_mode" "$_actual" "$current_filesize" "$pipe_duration"
             pipeline_success=0
         fi
-    
+
     else
         # Handle FAIL code (1) or others
         local pipe_duration=$(( $(date +%s) - pipe_start ))

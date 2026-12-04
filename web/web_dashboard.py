@@ -1,9 +1,87 @@
-from datetime import datetime, timedelta
-import pytz
-from flask import Flask, render_template, jsonify, request
+from datetime import datetime, timedelta, timezone
+import os
+import secrets
+from flask import Flask, render_template, jsonify, request, redirect, url_for, make_response
 import common
 
 app = Flask(__name__)
+
+# --- Optional access protection -------------------------------------------------
+# Set WEB_TOKEN to require a shared secret for every page/API call. Clients may pass it as
+# ?token=..., header X-Auth-Token, or cookie (set once via /login?token=... so the dashboard's
+# JavaScript calls keep working). Without WEB_TOKEN the dashboard stays open (legacy behaviour).
+WEB_TOKEN = os.environ.get('WEB_TOKEN', '')
+COOKIE_NAME = 'ftr_token'
+
+
+def _token_ok():
+    if not WEB_TOKEN:
+        return True
+    supplied = request.args.get('token') or request.headers.get('X-Auth-Token') or request.cookies.get(COOKIE_NAME)
+    return bool(supplied) and secrets.compare_digest(supplied, WEB_TOKEN)
+
+
+@app.route('/login')
+def login():
+    if not WEB_TOKEN:
+        return redirect(url_for('index'))
+    supplied = request.args.get('token', '')
+    if not supplied or not secrets.compare_digest(supplied, WEB_TOKEN):
+        return jsonify({'error': 'authentication required'}), 401
+    resp = make_response(redirect(url_for('index')))
+    resp.set_cookie(COOKIE_NAME, WEB_TOKEN, httponly=True, samesite='Lax', max_age=30 * 24 * 3600)
+    return resp
+
+
+@app.route('/healthz')
+def healthz():
+    return jsonify({'ok': True})
+
+
+@app.before_request
+def _require_token():
+    if request.endpoint in ('login', 'healthz', 'static'):
+        return None
+    if not _token_ok():
+        if request.path.startswith('/api/') or request.path == '/metrics':
+            return jsonify({'error': 'authentication required'}), 401
+        return redirect(url_for('login', token=request.args.get('token', '')))
+    return None
+
+
+# --- Prometheus metrics ---------------------------------------------------------
+@app.route('/metrics')
+def metrics():
+    """Minimal text exposition: event counters by type/status/fail_type (all-time and last 24h)
+    plus the age of the newest event. Read-only."""
+    conn = common.get_db_connection()
+    if conn is None:
+        return '# database unavailable\n', 503
+    try:
+        lines = []
+        now = int(datetime.now().timestamp())
+        day_ago = now - 86400
+        rows = conn.execute(
+            "SELECT type, status, COALESCE(fail_type,'') AS fail_type, COUNT(*) AS c, COALESCE(SUM(filesize),0) AS b "
+            "FROM events GROUP BY type, status, fail_type").fetchall()
+        for r in rows:
+            labels = f'type="{r["type"]}",status="{r["status"]}",fail_type="{r["fail_type"]}"'
+            lines.append(f'frigate_telegram_events_total{{{labels}}} {r["c"]}')
+            lines.append(f'frigate_telegram_bytes_total{{{labels}}} {r["b"]}')
+        rows = conn.execute(
+            "SELECT type, status, COALESCE(fail_type,'') AS fail_type, COUNT(*) AS c "
+            "FROM events WHERE created_at >= ? GROUP BY type, status, fail_type", (day_ago,)).fetchall()
+        for r in rows:
+            labels = f'type="{r["type"]}",status="{r["status"]}",fail_type="{r["fail_type"]}"'
+            lines.append(f'frigate_telegram_events_24h{{{labels}}} {r["c"]}')
+        row = conn.execute("SELECT MAX(created_at) AS m FROM events").fetchone()
+        newest = int(row['m']) if row and row['m'] else 0
+        lines.append(f'frigate_telegram_last_event_timestamp_seconds {newest}')
+        lines.append(f'frigate_telegram_last_event_age_seconds {(now - newest) if newest else -1}')
+        return '\n'.join(lines) + '\n', 200, {'Content-Type': 'text/plain; version=0.0.4'}
+    finally:
+        conn.close()
+
 
 # --- Routes ---
 
@@ -646,7 +724,7 @@ def get_timeline():
         target_date = date_str if date_str else datetime.now(common.LOCAL_TZ).strftime('%Y-%m-%d')
         try:
             local_dt_start = datetime.strptime(target_date, '%Y-%m-%d')
-            local_dt_start = common.LOCAL_TZ.localize(local_dt_start)
+            local_dt_start = local_dt_start.replace(tzinfo=common.LOCAL_TZ)
             ts_start = local_dt_start.timestamp()
             ts_end = (local_dt_start + timedelta(days=1)).timestamp()
         except ValueError:
@@ -877,7 +955,7 @@ def get_performance():
     
     # Fallback to last 7 days if no params provided
     if not start_ts or not end_ts:
-        end_ts = datetime.now(pytz.utc).timestamp()
+        end_ts = datetime.now(timezone.utc).timestamp()
         start_ts = end_ts - (7 * 24 * 60 * 60)
 
     try:
@@ -1048,4 +1126,11 @@ def get_camera_performance():
         conn.close()
 
 if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=common.PORT, debug=False)
+    host = os.environ.get('WEB_HOST', '0.0.0.0')
+    threads = int(os.environ.get('WEB_THREADS', '8'))
+    try:
+        from waitress import serve
+        serve(app, host=host, port=common.PORT, threads=threads, ident=None)
+    except ImportError:
+        # Development fallback only: the Flask development server is not meant for production
+        app.run(host=host, port=common.PORT, debug=False)

@@ -2,14 +2,14 @@ import os
 import sys
 import sqlite3
 import base64
-import pytz
-from datetime import datetime
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 # System Configuration
 DB_FILE = os.path.abspath(os.environ.get('DB_FILE', '/app/data/video_history.sqlite'))
 PORT = int(os.environ.get('WEB_PORT', '8080'))
 env_tz = os.environ.get('TZ', 'Asia/Ho_Chi_Minh')
-LOCAL_TZ = pytz.timezone(env_tz)
+LOCAL_TZ = ZoneInfo(env_tz)  # stdlib zoneinfo; tz names come from the system tzdata
 
 def diagnose_db_issues(db_path, error_msg):
     """
@@ -54,7 +54,7 @@ def get_db_connection():
 def format_timestamp(ts):
     """Converts unix timestamp to local readable string."""
     if not ts: return ""
-    dt_utc = datetime.fromtimestamp(ts, pytz.utc)
+    dt_utc = datetime.fromtimestamp(ts, timezone.utc)
     dt_local = dt_utc.astimezone(LOCAL_TZ)
     return dt_local.strftime('%Y-%m-%d %H:%M:%S')
 
@@ -71,7 +71,6 @@ def parse_frontend_datetime(iso_str):
     if not iso_str: return None
     try:
         dt = datetime.strptime(iso_str, "%Y-%m-%dT%H:%M")
-        localized = LOCAL_TZ.localize(dt)
-        return localized.timestamp()
+        return dt.replace(tzinfo=LOCAL_TZ).timestamp()
     except ValueError:
         return None

@@ -159,12 +159,24 @@ REC_DURATION_MIN=15  # Send 15-minute clips
 
 ### Timelapse Mode
 
-Creates time-compressed videos from HLS streams.
+Creates time-compressed videos from HLS streams. Hardware encoded only by default (`TIMELAPSE_CODEC=auto`:
+VAAPI on Intel iGPU, NVENC on NVIDIA; CPU `libx264` only with `TIMELAPSE_ALLOW_CPU=true`).
 
 ```bash
 MODE=timelapse
 TIMELAPSE_HOURS=6     # 6 hours of footage
 TIMELAPSE_SPEED=60    # 60x speed (1 hour = 1 minute)
+```
+
+### All-in-One Mode (recommended)
+
+`MODE=all` runs the record daemon, the timelapse daemon **and** the web dashboard inside one container
+(what used to be three containers). A small supervisor restarts any child that exits, each daemon keeps its
+own lock file, temp directory and heartbeat, and `docker stop` is forwarded gracefully.
+
+```bash
+MODE=all
+WEB_PORT=8080        # dashboard (waitress WSGI); set WEB_TOKEN to protect it
 ```
 
 ### Test Modes
@@ -187,16 +199,21 @@ The web dashboard provides a user-friendly interface for monitoring camera stati
 
 ### Quick Start
 
-1. Ensure the `frigate-web-dashboard` service is included in your `docker-compose.yml`:
+With `MODE=all` the dashboard is already part of the main container — publish `WEB_PORT` (the compose file maps it to `8888`) and open `http://<host>:8888`.
+Set `WEB_TOKEN=<secret>` to protect it: the first visit to `http://<host>:8888/login?token=<secret>` stores an HttpOnly cookie and the dashboard works as usual; API clients may send `X-Auth-Token` or `?token=`.
+`/metrics` exposes Prometheus counters (`frigate_telegram_events_total{type,status,fail_type}`, `frigate_telegram_last_event_age_seconds`, …).
+
+If you prefer the separate image, keep the `frigate-web-dashboard` service from `docker-compose.legacy.yml`:
+
    ```yaml
    frigate-web-dashboard:
-     image: ghcr.io/silverknightkma/frigate-telegram-record-web:1.1.5
+     image: ghcr.io/silverknightkma/frigate-telegram-record-web:latest
      container_name: frigate-web-dashboard
      restart: unless-stopped
      ports:
        - "8080:8080"
      volumes:
-       - ./data:/app/data:ro
+       - ./data:/app/data   # rw: WAL readers need the -shm file next to the DB
      environment:
        - DB_FILE=/app/data/video_history.sqlite
        - WEB_PORT=8080
@@ -220,22 +237,31 @@ For more details, see the [web dashboard README](web/README.md).
 
 ### Running Both Record and Timelapse
 
-You can run both modes simultaneously by using two separate containers. See the example in `docker-compose.yml`:
+Use `MODE=all` (one container, see above). The previous two-container layout is kept in `docker-compose.legacy.yml`:
 
 ```bash
-docker-compose up -d frigate-telegram-record frigate-telegram-timelapse
+docker-compose -f docker-compose.legacy.yml up -d frigate-telegram-record frigate-telegram-timelapse
 ```
 
 ### Using Hardware Acceleration
 
-For timelapse mode with Intel GPU acceleration:
+Timelapse rendering is **hardware-only by default** (`TIMELAPSE_ALLOW_CPU=false`). The encoder is detected at start-up with a real 1-second encode:
+
+| Host | `TIMELAPSE_CODEC=auto` picks | Requirements |
+|------|------------------------------|--------------|
+| Intel iGPU (VAAPI) | `h264_vaapi` (same ffmpeg, `--enable-vaapi` + `intel-media-va-driver-non-free`) | map `/dev/dri/renderD128` into the container |
+| NVIDIA (NVENC/NVDEC) | `h264_nvenc` (prebuilt ffmpeg 7.1 + NVENC API 12.1) | GPU reservation in compose (`deploy.resources.reservations.devices`, i.e. `--gpus all`) + `NVIDIA_DRIVER_CAPABILITIES=compute,video,utility`; driver **535** or newer. ffmpeg 8+/headers 13 would need driver 580 — rebuild `docker/ffmpeg-hw.Dockerfile` after a driver upgrade |
+| neither | nothing — timelapse is disabled and logged as `CRITICAL` (record + web keep working) | set `TIMELAPSE_ALLOW_CPU=true` to accept CPU rendering |
+
+NVIDIA path details: NVDEC (`hevc_cuvid`/`h264_cuvid`) decodes **and** resizes on the GPU (`-resize`), timestamps are compressed with `setpts`, frames go straight into `h264_nvenc` — no system-memory copies, no CPU scaling.
+
+Intel iGPU host:
 
 1. Ensure your user has access to the GPU device:
    ```bash
    sudo usermod -aG video $(whoami)
    ```
-
-2. Add device mapping in `docker-compose.yml` (already included in the example).
+2. Add the `/dev/dri/renderD128` device mapping in `docker-compose.yml` (and remove the `runtime: nvidia` lines).
 
 ### Custom Telegram API Server
 
@@ -271,13 +297,15 @@ For running the web dashboard locally, see `web/README.md`. Install Python depen
 
 ## 🧩 Docker build & hardware acceleration notes
 
-- The `Dockerfile` installs an Intel media driver only when building for the `amd64` architecture (via the `TARGETARCH` build-arg). If you need VAAPI acceleration, build/run on `amd64` and map `/dev/dri/renderD128` into the container.
+- The image is **Debian slim based** (glibc): the NVIDIA driver libraries injected by the nvidia container runtime (`libcuda.so.1`, `libnvidia-encode.so.1`, `libnvcuvid.so.1`) are glibc binaries and do not load on Alpine/musl — that was verified the hard way (`dlvsym` / `__register_atfork` missing, segfault with `gcompat`).
+- `ffmpeg` and `ffprobe` are **not** taken from the distro: Debian's ffmpeg has no NVENC and drags in ~600 MB of llvm/mesa/icu. They come from a small prebuilt image, [`docker/ffmpeg-hw.Dockerfile`](docker/ffmpeg-hw.Dockerfile) (ffmpeg 7.1.x compiled once with `--enable-nvdec --enable-cuvid --enable-nvenc --enable-libx264 --enable-vaapi --enable-openssl`, nv-codec-headers 12.1.x = NVENC API 12.1, the newest API supported by driver 535; both tarballs sha256-pinned), published as `ghcr.io/silverknightkma/ffmpeg-hw:<ffmpeg>-<headers>` and copied in by the main `Dockerfile`. `/usr/local/bin/ffmpeg-nvenc` is a symlink to the same binary (`FFMPEG_NVENC_BIN`).
+- Rebuilding that image takes ~15 min (12 threads) and is needed only when the versions change — e.g. after a driver upgrade to 580+: edit the `ARG`s in `docker/ffmpeg-hw.Dockerfile` (versions + sha256) and run:
 
-Build example:
-
-```bash
-docker build --build-arg TARGETARCH=$(uname -m) -t frigate-telegram-record:local .
-```
+  ```bash
+  docker build -f docker/ffmpeg-hw.Dockerfile -t ghcr.io/silverknightkma/ffmpeg-hw:7.1.6-n12.1.14.1 .
+  docker build -t frigate-telegram-record:local .      # main image, fast
+  ```
+- The Intel media driver (`intel-media-va-driver-non-free`) is installed only when building for `amd64` (via the `TARGETARCH` build-arg). If you need VAAPI acceleration, build/run on `amd64` and map `/dev/dri/renderD128` into the container.
 
 ## 🧾 License
 

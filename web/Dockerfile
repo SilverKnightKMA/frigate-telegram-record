@@ -27,4 +27,5 @@ ENV WEB_PORT=8080
 EXPOSE 8080
 
 # Launch the application
+# Launch the application (waitress WSGI server, see web_dashboard.py)
 CMD ["python", "web_dashboard.py"]
