@@ -98,9 +98,11 @@ jobs:
         run: bash tests/test_telegram.sh
 
       - name: compose file syntax
+        # compose v2 ships with the runner's docker CLI (the docker/compose:alpine-2.29 image tag is gone)
         run: |
+          docker compose version
           for f in docker-compose.yml docker-compose.legacy.yml; do
-            docker run --rm -v "$PWD:/w" -w /w docker/compose:alpine-2.29 config -q "$f"
+            docker compose -f "$f" config -q
           done
 
   build-ffmpeg-hw:
