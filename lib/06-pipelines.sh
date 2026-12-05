@@ -6,9 +6,8 @@
 #
 # Encoder abstraction (timelapse)
 #  TIMELAPSE_HW is resolved once by detect_hw_encoder (05-core.sh):
-#    vaapi → ffmpeg (libva)           : -hwaccel vaapi + scale_vaapi + h264_vaapi
-#    nvenc → FFMPEG_NVENC_BIN          : h264_nvenc; decode = CPU keyframes (default) | cuvid | cuda (NVDEC_DECODE)
-#    cpu   → Alpine ffmpeg        : libx264 (only when TIMELAPSE_ALLOW_CPU=true)
+#    vaapi → ffmpeg (libva)           : -hwaccel vaapi + scale_vaapi + h264_vaapi (Intel iGPU, optional)
+#    cpu   → ffmpeg (apk)              : libx264 — the default; frame-grab render decodes 1 IDR per output frame
 #  Rendered clips whose Telegram upload fails are KEPT on disk (KEEP_FAILED_DIR) so the next
 #  retry only re-uploads instead of re-downloading / re-rendering.
 # ==============================================================================
@@ -291,51 +290,26 @@ execute_clip_pipeline() {
 
 # --- Timelapse rendering ---------------------------------------------------------
 
-# Picks the CUVID decoder matching the source stream codec (hevc → hevc_cuvid, h264 → h264_cuvid)
-_pick_cuvid_decoder() {
-    local url="$1"
-    local codec
-    codec=$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of csv=p=0 "$url" 2>/dev/null | head -n 1 | tr -d '\r\n')
-    case "$codec" in
-        h264) echo "h264_cuvid" ;;
-        hevc|*) echo "hevc_cuvid" ;;
-    esac
-}
-
-# True when the frame-grab render should be used (TIMELAPSE_SEEK=auto|true|false): whenever frames are decoded on the
-# CPU - NVENC without NVDEC, or the CPU-only libx264 mode - because decoding only 1 IDR per output frame is far cheaper
-# than decoding the whole stream. Explicit NVENC_DECODE=keyframe or TIMELAPSE_SEEK=false keeps the single-ffmpeg path.
+# True when the frame-grab render should be used (TIMELAPSE_SEEK=auto|true|false): in the CPU (libx264) mode, because
+# decoding only 1 IDR per output frame is far cheaper than decoding the whole stream. TIMELAPSE_SEEK=false keeps the
+# single-ffmpeg whole-stream path (every frame decoded; only useful for low speeds where keyframes are too sparse).
 seek_mode_enabled() {
-    [ "${TIMELAPSE_SEEK:-auto}" == "false" ] && return 1
-    case "$TIMELAPSE_HW" in nvenc|cpu) ;; *) return 1 ;; esac
-    [ "${TIMELAPSE_SEEK:-auto}" == "true" ] && return 0
-    if [ "$TIMELAPSE_HW" == "nvenc" ]; then
-        [ "${NVENC_DECODE:-seek}" == "seek" ]
-    else
-        return 0
-    fi
+    [ "${TIMELAPSE_SEEK:-auto}" != "false" ] || return 1
+    [ "$TIMELAPSE_HW" == "cpu" ]
 }
 
-# Frame-grab render for GPUs with NVENC but no NVDEC (e.g. GRID P4-4Q vGPUs) and for the CPU-only libx264 mode. Decoding a whole chunk on the
-# CPU costs ~0.3 s per 4MP HEVC IDR (GOP 2 s → ~90 min per 6 h block), so instead only the HLS segment holding
-# each output frame is downloaded and its FIRST IDR decoded (≈0.5 s/frame → ≈10 min per 6 h block), piping raw
-# frames into ONE NVENC encoder. Output is exact CFR: frame k = source time k*speed/fps (no GOP jitter).
-# Missing recordings repeat the previous frame (keeps the timing). Globals: _seek_ok, _seek_missing.
+# Frame-grab render for the CPU-only libx264 mode. Decoding a whole chunk on the CPU costs ~0.3 s per 4MP HEVC frame
+# (GOP 2 s → ~90 min per 6 h block), so instead only the HLS segment holding each output frame is downloaded and its
+# FIRST IDR decoded (≈0.3-0.7 s/frame → ≈7-16 CPU-min per 6 h block), piping the raw frames into ONE libx264 encoder.
+# Output is exact CFR: frame k = source time k*speed/fps (no GOP jitter). Missing recordings repeat the previous
+# frame (keeps the timing). Globals: _seek_ok, _seek_missing (subshell-only; the parent reads "$out.seekstat").
 render_chunk_seek() {
     local url="$1" out="$2" w="$3" h="$4" dur="$5"
-    local bin base="${url%/index.m3u8}"
+    local base="${url%/index.m3u8}"
+    local bin="${TIMELAPSE_FFMPEG_BIN:-ffmpeg}"
     local fps="$TIMELAPSE_FPS" speed="$TIMELAPSE_SPEED"
-    local -a enc
-    if [ "$TIMELAPSE_HW" == "nvenc" ]; then
-        bin="$FFMPEG_NVENC_BIN"
-        enc=(-c:v h264_nvenc -preset "${NVENC_PRESET:-p4}" -tune hq -rc constqp -qp "$TIMELAPSE_QUALITY" -bf 0 -g $(( fps * 2 )) -an)
-    else
-        # CPU-only: libx264 on the few grabbed frames (≈0.2 CPU-s per 4MP frame at veryfast, ~4x smaller
-        # files than NVENC constqp at the same nominal quality) - a timelapse does not need a GPU encoder
-        bin="${TIMELAPSE_FFMPEG_BIN:-ffmpeg}"
-        enc=(-c:v libx264 -preset "${X264_PRESET:-veryfast}" -crf "$TIMELAPSE_QUALITY" -pix_fmt yuv420p
-             -g $(( fps * 2 )) -an)
-    fi
+    local -a enc=(-c:v libx264 -preset "${X264_PRESET:-veryfast}" -crf "$TIMELAPSE_QUALITY" -pix_fmt yuv420p
+                  -g $(( fps * 2 )) -an)
     local frame_bytes=$(( w * h * 3 / 2 ))
     local nframes=$(( dur * fps / speed ))
     local dir
@@ -421,40 +395,16 @@ build_render_args() {
                 -an "$out"
             )
             ;;
-        nvenc)
-            # setpts only rewrites timestamps, so the frames are handed to NVENC untouched.
-            # -fps_mode cfr makes the output a true TIMELAPSE_FPS stream (frames closer than 1/fps are
-            # dropped), so the speed is exact regardless of the camera GOP length.
-            local enc=(
-                -r "$TIMELAPSE_FPS" -fps_mode cfr
-                -c:v h264_nvenc -preset "${NVENC_PRESET:-p4}" -tune hq -rc constqp -qp "$TIMELAPSE_QUALITY" -bf 0
-                -g $(( TIMELAPSE_FPS * 2 ))
-                -an "$out"
-            )
-            case "${NVENC_DECODE:-seek}" in
-                cuvid)
-                    # cuvid decoder: GPU decode + GPU resize (-resize); needs NVDEC (absent on many vGPU profiles)
-                    RENDER_ARGS=("${input_opts[@]}" -c:v "$(_pick_cuvid_decoder "$url")" -resize "${w}x${h}" -i "$url" \
-                        -vf "setpts=PTS/$speed" "${enc[@]}") ;;
-                cuda)
-                    # zero-copy: CUDA frames from the NVDEC hwaccel go straight into NVENC (no resizing)
-                    RENDER_ARGS=("${input_opts[@]}" -hwaccel cuda -hwaccel_output_format cuda -i "$url" \
-                        -vf "setpts=PTS/$speed" "${enc[@]}") ;;
-                *)
-                    # single-process fallback (NVENC_DECODE=keyframe): CPU decode of keyframes only, one ffmpeg
-                    # for the whole chunk (≈5x cheaper than a full decode, but still ~0.3 s per IDR at GOP 2 s).
-                    # The default for GPUs without NVDEC is the frame-grab render (render_chunk_seek).
-                    RENDER_ARGS=("${input_opts[@]}" -skip_frame nokey -i "$url" \
-                        -vf "setpts=PTS/$speed,scale=${w}:${h}" "${enc[@]}") ;;
-            esac
-            ;;
         cpu)
+            # whole-stream path (TIMELAPSE_SEEK=false): every frame is decoded, setpts rewrites the timestamps and
+            # -fps_mode cfr picks the frames for an exact TIMELAPSE_FPS stream regardless of the camera GOP length.
             RENDER_ARGS=(
                 "${input_opts[@]}"
                 -i "$url"
                 -vf "setpts=PTS/$speed,scale=${w}:${h}"
-                -r "$TIMELAPSE_FPS"
-                -c:v libx264 -preset veryfast -crf "${X264_CRF:-23}"
+                -r "$TIMELAPSE_FPS" -fps_mode cfr
+                -c:v libx264 -preset "${X264_PRESET:-veryfast}" -crf "$TIMELAPSE_QUALITY" -pix_fmt yuv420p
+                -g $(( TIMELAPSE_FPS * 2 ))
                 -an "$out"
             )
             ;;

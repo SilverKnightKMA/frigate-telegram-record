@@ -2,53 +2,44 @@
 # ==============================================================================
 # frigate-telegram-record — all-in-one image (record + timelapse + web dashboard)
 #
-# ffmpeg + ffprobe 7.1.x with NVENC/NVDEC, VAAPI and libx264 come from a PREBUILT image:
-# docker/ffmpeg-hw.Dockerfile, built once per version (~15 min) and published as
-# ghcr.io/silverknightkma/ffmpeg-hw:<ffmpeg>-<headers>. nv-codec-headers 12.1.x = NVENC API 12.1,
-# the maximum supported by the NVIDIA 535 driver. Bump the build-arg FFMPEG_HW_IMAGE to switch
-# versions (e.g. after a driver upgrade to 580+). The distro ffmpeg is NOT installed (no NVENC,
-# ~600 MB of llvm/mesa deps).
+# Alpine. ffmpeg + ffprobe come straight from apk (6.1: libx264, H.264/HEVC, HLS fMP4, VAAPI):
+# no custom ffmpeg build is needed because the timelapse decodes ONE keyframe per output frame
+# (frame-grab render) and encodes with libx264 on the CPU (~7 CPU-min per 6 h block per camera at
+# x600). NVIDIA NVENC/NVDEC is not supported: the NVIDIA driver libraries are glibc-only and do not
+# load on musl, and on a GRID P4 vGPU they brought no benefit over x264 (measured, see README).
 #
-# Runtime: Debian slim (glibc is REQUIRED for the NVIDIA driver libraries; Alpine/musl cannot
-# load libcuda/libnvidia-encode). libva2 + the Intel media driver provide VAAPI on iGPU hosts,
-# python3 + waitress serve the web dashboard, the bash pipeline runs record + timelapse in one
-# container (MODE=all).
+# VAAPI (Intel iGPU) stays optional: libva-utils (vainfo) probes the device, intel-media-driver (iHD)
+# is only published for amd64. python3 + waitress serve the web dashboard; setpriv drops to
+# PUID/PGID; the bash pipeline runs record + timelapse in one container (MODE=all).
 # ==============================================================================
-ARG DEBIAN_IMAGE=debian:bookworm-slim
-ARG FFMPEG_HW_IMAGE=ghcr.io/silverknightkma/ffmpeg-hw:7.1.6-n12.1.14.1
-
-# Prebuilt ffmpeg/ffprobe (see docker/ffmpeg-hw.Dockerfile). ARG expansion in FROM is official.
-FROM ${FFMPEG_HW_IMAGE} AS ffmpeg-hw
-
-FROM ${DEBIAN_IMAGE}
+ARG ALPINE_IMAGE=alpine:3.21
+FROM ${ALPINE_IMAGE}
 ARG TARGETARCH
-ARG DEBIAN_FRONTEND=noninteractive
 LABEL org.opencontainers.image.source="https://github.com/SilverKnightKMA/frigate-telegram-record" \
-      org.opencontainers.image.description="Frigate → Telegram clip recorder, timelapse renderer and web dashboard (all-in-one, VAAPI/NVENC hardware encoding)"
+      org.opencontainers.image.description="Frigate → Telegram clip recorder, timelapse renderer and web dashboard (all-in-one; CPU-only by default, optional Intel VAAPI)"
 
-# bash pipeline + web dashboard (python3/flask/waitress from apt, no pip). jq parses Telegram JSON.
-# libva2 + vainfo probe VAAPI; intel-media-va-driver-non-free (VAAPI for Intel iGPU) lives in the
-# non-free component and only exists on amd64, so it is installed only there.
-RUN set -eux; \
-    if [ "$TARGETARCH" = "amd64" ]; then \
-        sed -i 's/^Components: main$/Components: main non-free non-free-firmware/' /etc/apt/sources.list.d/debian.sources; \
-    fi; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends \
-        bash curl ca-certificates coreutils file jq sqlite3 tzdata libva2 libva-drm2 vainfo \
-        python3 python3-flask python3-waitress; \
-    if [ "$TARGETARCH" = "amd64" ]; then apt-get install -y --no-install-recommends intel-media-va-driver-non-free; fi; \
-    rm -rf /var/lib/apt/lists/*
+RUN apk add --no-cache \
+        bash \
+        ca-certificates \
+        coreutils \
+        curl \
+        ffmpeg \
+        file \
+        jq \
+        libva-utils \
+        python3 \
+        py3-flask \
+        py3-waitress \
+        setpriv \
+        sqlite \
+        tzdata \
+    && if [ "$TARGETARCH" = "amd64" ]; then apk add --no-cache intel-media-driver intel-gmmlib; fi
 
 ENV HEARTBEAT_MAX_AGE_SEC=300 \
     DATA_DIR=/app/data \
     PYTHONUNBUFFERED=1
 
 WORKDIR /app
-COPY --from=ffmpeg-hw /usr/local/bin/ffmpeg /usr/local/bin/ffmpeg
-COPY --from=ffmpeg-hw /usr/local/bin/ffprobe /usr/local/bin/ffprobe
-# The NVENC binary of the app (FFMPEG_NVENC_BIN) is this same ffmpeg
-RUN ln -s /usr/local/bin/ffmpeg /usr/local/bin/ffmpeg-nvenc
 COPY lib/ /app/lib/
 COPY web/ /app/web/
 COPY app.sh healthcheck.sh /app/

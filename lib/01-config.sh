@@ -114,22 +114,17 @@ TIMELAPSE_STRICT_RETRY="${TIMELAPSE_STRICT_RETRY:-false}"
 
 # [NEW] Timelapse Advanced Tuning
 TIMELAPSE_MIN_DURATION_SEC="${TIMELAPSE_MIN_DURATION_SEC:-60}" # Smart Skip threshold
-# TIMELAPSE_CODEC: auto (default) | h264_vaapi | h264_nvenc | libx264
-#   auto = vaapi if $VAAPI_DEVICE answers, else nvenc if an NVIDIA device + ffmpeg-nvenc binary work,
-#   else CPU (libx264) only when TIMELAPSE_ALLOW_CPU=true. Rendering never silently falls back to CPU.
+# TIMELAPSE_CODEC: libx264 (recommended, default in compose) | auto | h264_vaapi
+#   libx264 = CPU-only, no GPU; auto = VAAPI if $VAAPI_DEVICE answers, else CPU only when TIMELAPSE_ALLOW_CPU=true
+#   (rendering never silently falls back to CPU). h264_vaapi = force Intel iGPU.
 TIMELAPSE_CODEC="${TIMELAPSE_CODEC:-auto}"
 TIMELAPSE_ALLOW_CPU="${TIMELAPSE_ALLOW_CPU:-false}"
 TIMELAPSE_PIXEL_FORMAT="${TIMELAPSE_PIXEL_FORMAT:-nv12}" # Pixel format for scaling filter
-# ffmpeg binary that carries NVENC/NVDEC (built in the Dockerfile since Alpine's ffmpeg has no nvenc)
-FFMPEG_NVENC_BIN="${FFMPEG_NVENC_BIN:-/usr/local/bin/ffmpeg-nvenc}"
-NVENC_PRESET="${NVENC_PRESET:-p4}"
-TIMELAPSE_SEEK="${TIMELAPSE_SEEK:-auto}"           # auto|true|false: frame-grab render (1 IDR per output frame) for CPU-decoded timelapses
+TIMELAPSE_SEEK="${TIMELAPSE_SEEK:-auto}"           # auto|true|false: frame-grab render (1 IDR per output frame) for the CPU mode
 X264_PRESET="${X264_PRESET:-veryfast}"             # libx264 preset for the CPU-only timelapse mode
-NVENC_DECODE="${NVENC_DECODE:-auto}"              # auto|cuvid|cuda|seek|keyframe (resolved by _hw_test_nvenc)
-X264_CRF="${X264_CRF:-23}"                     # libx264 CRF, only used with TIMELAPSE_ALLOW_CPU=true
 TIMELAPSE_CHUNK_TIMEOUT_SEC="${TIMELAPSE_CHUNK_TIMEOUT_SEC:-3600}" # wall-clock cap per 1-h source chunk
 DOWNLOAD_MAX_SEC="${DOWNLOAD_MAX_SEC:-600}"    # Frigate clip.mp4 download timeout
-# Runtime state of hardware detection (set by detect_hw_encoder): vaapi | nvenc | cpu | none
+# Runtime state of encoder detection (set by detect_hw_encoder): vaapi | cpu | none
 TIMELAPSE_HW=""
 TIMELAPSE_FFMPEG_BIN=""
 

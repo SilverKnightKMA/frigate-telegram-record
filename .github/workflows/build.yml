@@ -7,7 +7,6 @@ on:
       - 'healthcheck.sh'
       - 'lib/**'
       - 'Dockerfile'
-      - 'docker/**'
       - 'web/**'
       - '.github/workflows/build.yml'
   release:
@@ -35,7 +34,6 @@ on:
       - 'healthcheck.sh'
       - 'lib/**'
       - 'Dockerfile'
-      - 'docker/**'
       - 'web/**'
       - '.github/workflows/build.yml'
 
@@ -53,7 +51,6 @@ jobs:
     outputs:
       app: ${{ steps.filter.outputs.app }}
       web: ${{ steps.filter.outputs.web }}
-      ffnv: ${{ steps.filter.outputs.ffnv }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -69,9 +66,6 @@ jobs:
               - 'lib/**'
               - 'Dockerfile'
               - 'docker/**'
-              - '.github/workflows/build.yml'
-            ffnv:
-              - 'docker/ffmpeg-hw.Dockerfile'
               - '.github/workflows/build.yml'
             web:
               - 'web/**'
@@ -105,119 +99,10 @@ jobs:
             docker compose -f "$f" config -q
           done
 
-  build-ffmpeg-hw:
-    name: Prebuilt ffmpeg-hw (NVENC/NVDEC + VAAPI, glibc)
-    runs-on: ubuntu-latest
-    needs: [changes, lint]
-    # Always runs: the compile layer is served from the GHA cache unless the version args change.
-    # Tag <ffmpeg>-<headers>; the main image copies /usr/local/bin/ffmpeg + ffprobe from it.
-    strategy:
-      matrix:
-        include:
-          - platform: linux/amd64
-            cache_scope: ffnv-amd64
-          - platform: linux/arm64
-            cache_scope: ffnv-arm64
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Log in to the Container Registry
-        uses: docker/login-action@v4
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Compute image tag (<ffmpeg>-<headers>, read from the Dockerfile ARGs)
-        id: ver
-        run: |
-          FFV=$(grep -oE '^ARG FFMPEG_VERSION=[^ ]+' docker/ffmpeg-hw.Dockerfile | cut -d= -f2)
-          NVH=$(grep -oE '^ARG NVHEADERS_VERSION=[^ ]+' docker/ffmpeg-hw.Dockerfile | cut -d= -f2)
-          echo "tag=${FFV}-${NVH}" >> "$GITHUB_OUTPUT"
-          echo "name=${REGISTRY}/${GITHUB_REPOSITORY_OWNER,,}/ffmpeg-hw" >> "$GITHUB_OUTPUT"   # registry paths must be lowercase
-
-      - name: Build and push (by digest, merged below)
-        id: build
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: ./docker/ffmpeg-hw.Dockerfile
-          platforms: ${{ matrix.platform }}
-          # Versions and sha256 pins live in docker/ffmpeg-hw.Dockerfile (edit them there to rebuild)
-          push: true
-          outputs: type=image,name=${{ steps.ver.outputs.name }},push-by-digest=true,name-canonical=true
-          cache-from: type=gha,scope=${{ matrix.cache_scope }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.cache_scope }}
-          provenance: false
-
-      - name: Export digest
-        run: |
-          mkdir -p /tmp/digests
-          digest="${{ steps.build.outputs.digest }}"
-          touch "/tmp/digests/${digest#sha256:}"
-
-      - name: Upload digest
-        uses: actions/upload-artifact@v4
-        with:
-          name: digests-${{ matrix.platform == 'linux/amd64' && 'amd64' || 'arm64' }}
-          path: /tmp/digests/*
-          if-no-files-found: error
-          retention-days: 1
-
-  merge-ffmpeg-hw:
-    name: Merge ffmpeg-hw manifest
-    runs-on: ubuntu-latest
-    needs: [build-ffmpeg-hw]
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Compute image tag
-        id: ver
-        run: |
-          FFV=$(grep -oE '^ARG FFMPEG_VERSION=[^ ]+' docker/ffmpeg-hw.Dockerfile | cut -d= -f2)
-          NVH=$(grep -oE '^ARG NVHEADERS_VERSION=[^ ]+' docker/ffmpeg-hw.Dockerfile | cut -d= -f2)
-          echo "tag=${FFV}-${NVH}" >> "$GITHUB_OUTPUT"
-          echo "name=${REGISTRY}/${GITHUB_REPOSITORY_OWNER,,}/ffmpeg-hw" >> "$GITHUB_OUTPUT"   # registry paths must be lowercase
-      - name: Download digests
-        uses: actions/download-artifact@v4
-        with:
-          path: /tmp/digests
-          pattern: digests-*
-          merge-multiple: true
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Log in to the Container Registry
-        uses: docker/login-action@v4
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Create manifest list and push
-        working-directory: /tmp/digests
-        run: |
-          docker buildx imagetools create -t "${{ steps.ver.outputs.name }}:${{ steps.ver.outputs.tag }}" \
-            -t "${{ steps.ver.outputs.name }}:latest" \
-            $(printf '${{ steps.ver.outputs.name }}@sha256:%s ' *)
-
-      - name: Inspect image
-        run: |
-          docker buildx imagetools inspect ${{ steps.ver.outputs.name }}:${{ steps.ver.outputs.tag }}
-
   build-app:
     name: Build Record/Timelapse App
     runs-on: ubuntu-latest
-    needs: [changes, lint, merge-ffmpeg-hw]
+    needs: [changes, lint]
     if: ${{ needs.changes.outputs.app == 'true' || github.event_name == 'release' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.force_build == true) }}
     steps:
       - name: Checkout repository
@@ -256,22 +141,12 @@ jobs:
             type=ref,event=branch,enable=${{ !endsWith(github.ref, 'main') }}
             type=match,pattern=\d.\d.\d$,priority=901
 
-      - name: Compute ffmpeg-hw image tag
-        id: ver
-        run: |
-          FFV=$(grep -oE '^ARG FFMPEG_VERSION=[^ ]+' docker/ffmpeg-hw.Dockerfile | cut -d= -f2)
-          NVH=$(grep -oE '^ARG NVHEADERS_VERSION=[^ ]+' docker/ffmpeg-hw.Dockerfile | cut -d= -f2)
-          echo "tag=${FFV}-${NVH}" >> "$GITHUB_OUTPUT"
-          echo "name=${REGISTRY}/${GITHUB_REPOSITORY_OWNER,,}/ffmpeg-hw" >> "$GITHUB_OUTPUT"   # registry paths must be lowercase
-
       - name: Build and push Record/Timelapse image
         uses: docker/build-push-action@v7
         with:
           context: .
           file: ./Dockerfile
           push: true
-          build-args: |
-            FFMPEG_HW_IMAGE=${{ steps.ver.outputs.name }}:${{ steps.ver.outputs.tag }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=record

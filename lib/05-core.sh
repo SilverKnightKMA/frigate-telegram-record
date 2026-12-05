@@ -21,7 +21,7 @@ verify_system_dependencies() {
     done
 
     # [Ops] Hardware encoder detection for timelapse rendering (see detect_hw_encoder below)
-    # Purpose: the timelapse pipeline only runs with a working HW encoder (VAAPI or NVENC) unless
+    # Purpose: the timelapse pipeline only runs with a working encoder (VAAPI, or libx264 on the CPU) unless
     # TIMELAPSE_ALLOW_CPU=true. Detection happens once at start and is re-run by the daemon loop.
     case "$MODE" in
         timelapse|test_timelapse|all) detect_hw_encoder ;;
@@ -58,8 +58,8 @@ verify_system_dependencies() {
 }
 
 # --- Hardware encoder detection -------------------------------------------------
-# Each probe does a REAL 1-second encode (not just an encoder list lookup) because the encode
-# is where driver/API mismatches surface (e.g. NVENC API 13 binaries on a 535 driver fail here).
+# The probe does a REAL 1-second encode (not just an encoder list lookup) because the encode is where
+# driver/device problems surface. VAAPI (Intel iGPU) is optional; the default encoder is CPU libx264.
 _hw_test_vaapi() {
     command -v vainfo >/dev/null 2>&1 || return 1
     [ -e "$VAAPI_DEVICE" ] || return 1
@@ -69,41 +69,8 @@ _hw_test_vaapi() {
         -f lavfi -i testsrc=size=640x360:rate=5 -t 1 -vf "format=nv12,hwupload" -c:v h264_vaapi -f null - >/dev/null 2>&1
 }
 
-# NVDEC round trip: encode 1 s with NVENC, decode it with h264_cuvid. Many vGPU profiles (GRID P4-4Q)
-# expose NVENC but no NVDEC (cuvidCreateDecoder -> CUDA_ERROR_NOT_SUPPORTED), so this is optional.
-_hw_test_nvdec() {
-    local bin="$1"
-    local d
-    d=$(mktemp -d 2>/dev/null) || return 1
-    timeout 30 "$bin" -hide_banner -loglevel error -f lavfi -i testsrc=size=640x360:rate=5 -t 1 -c:v h264_nvenc -y "$d/t.mp4" >/dev/null 2>&1 \
-        && timeout 30 "$bin" -hide_banner -loglevel error -c:v h264_cuvid -i "$d/t.mp4" -f null - >/dev/null 2>&1
-    local rc=$?
-    rm -rf "$d"
-    return $rc
-}
-
-# Requires NVENC; resolves NVENC_DECODE (cuvid | cuda | seek | keyframe). "auto" uses NVDEC (cuvid) when it
-# works and falls back to the frame-grab render (seek) otherwise - the only fast option without NVDEC.
-_hw_test_nvenc() {
-    local bin="${FFMPEG_NVENC_BIN:-/usr/local/bin/ffmpeg-nvenc}"
-    [ -x "$bin" ] || return 1
-    ls /dev/nvidia* >/dev/null 2>&1 || return 1
-    "$bin" -hide_banner -encoders 2>/dev/null | grep -q " h264_nvenc" || return 1
-    # Real encode: driver / NVENC API mismatches (e.g. API 13 binary on a 535 driver) only surface here
-    timeout 30 "$bin" -hide_banner -loglevel error -f lavfi -i testsrc=size=640x360:rate=5 -t 1 -c:v h264_nvenc -f null - >/dev/null 2>&1 || return 1
-    local want="${NVENC_DECODE:-auto}"
-    case "$want" in seek|cpu|keyframe) NVENC_DECODE="$want"; return 0 ;; esac
-    if "$bin" -hide_banner -decoders 2>/dev/null | grep -q " h264_cuvid" && _hw_test_nvdec "$bin"; then
-        NVENC_DECODE="cuvid"
-        return 0
-    fi
-    log "INFO: NVDEC (cuvid) not usable on this GPU - grabbing 1 keyframe per output frame and encoding with NVENC (NVENC_DECODE=seek)."
-    NVENC_DECODE="seek"
-    return 0
-}
-
-# Selects the encoder for timelapse rendering according to TIMELAPSE_CODEC (auto|vaapi|nvenc|cpu).
-# Sets globals: TIMELAPSE_HW (vaapi|nvenc|cpu|none) and TIMELAPSE_FFMPEG_BIN.
+# Selects the encoder for timelapse rendering according to TIMELAPSE_CODEC (auto|vaapi|libx264).
+# Sets globals: TIMELAPSE_HW (vaapi|cpu|none) and TIMELAPSE_FFMPEG_BIN.
 detect_hw_encoder() {
     local want="${TIMELAPSE_CODEC:-auto}"
     TIMELAPSE_HW="none"
@@ -112,17 +79,12 @@ detect_hw_encoder() {
         h264_vaapi|vaapi)
             if _hw_test_vaapi; then TIMELAPSE_HW="vaapi"
             else log "WARNING: TIMELAPSE_CODEC=$want requested but VAAPI is not usable on $VAAPI_DEVICE."; fi ;;
-        h264_nvenc|nvenc)
-            if _hw_test_nvenc; then TIMELAPSE_HW="nvenc"; TIMELAPSE_FFMPEG_BIN="$FFMPEG_NVENC_BIN"
-            else log "WARNING: TIMELAPSE_CODEC=$want requested but NVENC is not usable ($FFMPEG_NVENC_BIN)."; fi ;;
         libx264|cpu)
             TIMELAPSE_HW="cpu" ;;
         auto)
-            if _hw_test_vaapi; then TIMELAPSE_HW="vaapi"
-            elif _hw_test_nvenc; then TIMELAPSE_HW="nvenc"; TIMELAPSE_FFMPEG_BIN="$FFMPEG_NVENC_BIN"
-            fi ;;
+            if _hw_test_vaapi; then TIMELAPSE_HW="vaapi"; fi ;;
         *)
-            log "WARNING: Unknown TIMELAPSE_CODEC '$want' (expected auto|h264_vaapi|h264_nvenc|libx264)." ;;
+            log "WARNING: Unknown TIMELAPSE_CODEC '$want' (expected auto|h264_vaapi|libx264)." ;;
     esac
     # Explicit opt-in for CPU rendering; never silently fall back to CPU
     if [ "$TIMELAPSE_HW" == "none" ] && is_true "${TIMELAPSE_ALLOW_CPU:-false}"; then
@@ -130,12 +92,10 @@ detect_hw_encoder() {
     fi
     case "$TIMELAPSE_HW" in
         vaapi) log "🎨 Timelapse encoder: VAAPI ($VAAPI_DEVICE)" ;;
-        nvenc) log "🎨 Timelapse encoder: NVIDIA NVENC, decode mode=${NVENC_DECODE:-seek} ($FFMPEG_NVENC_BIN)"
-               [ "$want" == "auto" ] && log "INFO: for x600-style timelapses TIMELAPSE_CODEC=libx264 needs no GPU and gives ~1.4x smaller files at equal quality." ;;
         cpu)   if [ "$want" == "libx264" ] || [ "$want" == "cpu" ]; then
                    log "🎨 Timelapse encoder: CPU libx264 (TIMELAPSE_CODEC=$want, no GPU needed)"
                else log "🎨 Timelapse encoder: CPU libx264 (fallback, TIMELAPSE_ALLOW_CPU=true)"; fi ;;
-        none)  log "CRITICAL: No hardware encoder available (VAAPI device '$VAAPI_DEVICE' and NVENC binary '$FFMPEG_NVENC_BIN' both unusable) and TIMELAPSE_ALLOW_CPU=false. Timelapse rendering is DISABLED." ;;
+        none)  log "CRITICAL: No hardware encoder available (VAAPI device '$VAAPI_DEVICE' unusable) and TIMELAPSE_ALLOW_CPU=false. Set TIMELAPSE_CODEC=libx264 for the CPU-only mode. Timelapse rendering is DISABLED." ;;
     esac
     return 0
 }

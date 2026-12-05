@@ -11,19 +11,9 @@ services:
     container_name: frigate-telegram
     restart: unless-stopped
     stop_grace_period: 30s
-    # --- GPU is OPTIONAL and off by default: for a x600 timelapse libx264 on the CPU gives the same
-    #     quality at ~1.4x smaller files for ≈7 CPU-min per 6 h block per camera. Enable hardware only
-    #     for low-speed timelapses (full-stream decode) on a GPU that really has NVDEC / QuickSync:
-    #   NVIDIA NVENC: uncomment, set TIMELAPSE_CODEC=auto|h264_nvenc and add
-    #     NVIDIA_DRIVER_CAPABILITIES=compute,video,utility   ("video" = libnvidia-encode + libnvcuvid)
-    # deploy:
-    #   resources:
-    #     reservations:
-    #       devices:
-    #         - driver: nvidia
-    #           count: all
-    #           capabilities: [gpu]
-    #   Intel iGPU (VAAPI): uncomment instead, set TIMELAPSE_CODEC=h264_vaapi + VAAPI_DEVICE
+    # --- Timelapse is CPU-only by default (TIMELAPSE_CODEC=libx264): no GPU, no device mapping. For an Intel iGPU
+    #     host VAAPI is optional: uncomment, set TIMELAPSE_CODEC=h264_vaapi + VAAPI_DEVICE=/dev/dri/renderD128.
+    #     NVIDIA NVENC is not supported by this image (see README).
     # devices:
     #   - /dev/dri/renderD128:/dev/dri/renderD128
     # Scratch space for downloads/renders. tmpfs keeps it off disk; size it for
@@ -42,7 +32,7 @@ services:
       - ERROR_CHAT_ID=${ERROR_CHAT_ID}
       - FRIGATE_HOST=${FRIGATE_HOST:-http://frigate:5000}
       - TELEGRAM_API_URL=${TELEGRAM_API_URL:-https://api.telegram.org}
-      - TIMELAPSE_CODEC=libx264         # recommended: CPU-only, no GPU. auto | h264_nvenc | h264_vaapi = hardware (needs the GPU block above)
+      - TIMELAPSE_CODEC=libx264         # CPU-only, no GPU (recommended). auto | h264_vaapi = Intel VAAPI (needs the /dev/dri mapping above)
       - X264_PRESET=veryfast
       - TIMELAPSE_THREAD_ID=${TIMELAPSE_THREAD_ID:-}
       - TIMELAPSE_HOURS=6
