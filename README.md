@@ -159,9 +159,10 @@ REC_DURATION_MIN=15  # Send 15-minute clips
 
 ### Timelapse Mode
 
-Creates time-compressed videos from HLS streams. Hardware encoded by default (`TIMELAPSE_CODEC=auto`:
-VAAPI on Intel iGPU, NVENC on NVIDIA); `TIMELAPSE_CODEC=libx264` is a fully CPU-only mode that needs **no GPU**
-(see "CPU-only mode" below).
+Creates time-compressed videos from HLS streams. **CPU-only by default** (`TIMELAPSE_CODEC=libx264`, no GPU, no
+device mapping — for a x600 timelapse it matches hardware encoders in quality with ~1.4× smaller files for a few
+CPU-minutes per block). Hardware encoders (VAAPI on Intel iGPU, NVENC on NVIDIA) stay available through
+`TIMELAPSE_CODEC=auto|h264_vaapi|h264_nvenc` — see "Timelapse encoding" below.
 
 ```bash
 MODE=timelapse
@@ -244,27 +245,32 @@ Use `MODE=all` (one container, see above). The previous two-container layout is 
 docker-compose -f docker-compose.legacy.yml up -d frigate-telegram-record frigate-telegram-timelapse
 ```
 
-### Using Hardware Acceleration
+### Timelapse encoding: CPU-only (default) vs hardware
 
-Timelapse rendering is **hardware-only by default** (`TIMELAPSE_ALLOW_CPU=false`). The encoder is detected at start-up with a real 1-second encode:
+Timelapse rendering decodes **one keyframe per output frame** (frame-grab render, see below), so the encoder only ever sees
+`TIMELAPSE_HOURS × 3600 × TIMELAPSE_FPS / TIMELAPSE_SPEED` frames — e.g. 1080 for a 6 h block at x600/30 fps. That is why
+the **recommended setting is `TIMELAPSE_CODEC=libx264`**: no GPU, no driver coupling, and on the measured 2304×1296 HEVC
+camera x264 `veryfast` beat the Pascal NVENC of a GRID P4 at equal SSIM with ~1.4× fewer bits (and ~4× smaller files than
+NVENC `constqp 24` at the same quality *number*). Cost: ≈0.2 CPU-s per encoded frame → ≈7 CPU-min per 6 h block per
+camera including the keyframe decode (37 CPU-s measured for a 30 min block), wall time bounded by how fast Frigate serves
+the HLS segments, not by the encoder.
+
+Hardware encoding is **optional** (`TIMELAPSE_CODEC=auto`, detected at start-up with a real 1-second encode). It pays off
+only for low-speed timelapses (e.g. x30 = 1 frame per second, where keyframes every 2 s no longer suffice and the whole
+stream must be decoded) **and** a GPU that actually has a decoder (NVDEC / QuickSync):
 
 | Host | `TIMELAPSE_CODEC=auto` picks | Requirements |
 |------|------------------------------|--------------|
 | Intel iGPU (VAAPI) | `h264_vaapi` (same ffmpeg, `--enable-vaapi` + `intel-media-va-driver-non-free`) | map `/dev/dri/renderD128` into the container |
 | NVIDIA (NVENC) | `h264_nvenc` (prebuilt ffmpeg 7.1 + NVENC API 12.1) | GPU reservation in compose (`deploy.resources.reservations.devices`, i.e. `--gpus all`) + `NVIDIA_DRIVER_CAPABILITIES=compute,video,utility`; driver **535** or newer. ffmpeg 8+/headers 13 would need driver 580 — rebuild `docker/ffmpeg-hw.Dockerfile` after a driver upgrade |
-| any host (CPU-only) | `libx264` when `TIMELAPSE_CODEC=libx264` (or `TIMELAPSE_ALLOW_CPU=true` as fallback) | nothing — no GPU, no device mapping |
+| any host (CPU-only, default) | `libx264` | nothing — no GPU, no device mapping |
 
 Decode side (`NVENC_DECODE=auto`): NVDEC (`h264_cuvid`/`hevc_cuvid`) is used when the GPU has it. Many vGPU profiles do
-not — the GRID P4-4Q exposes NVENC but `cuvidCreateDecoder` returns `CUDA_ERROR_NOT_SUPPORTED` — so the default there is the
-**frame-grab render** (`TIMELAPSE_SEEK=auto`): for every output frame only the HLS segment holding it is downloaded and its
-first IDR decoded (≈0.7 s per 4MP HEVC frame on one core), the raw frames are piped into a single encoder, output is exact CFR.
-Cost: ≈13–16 CPU-min per 6 h block per camera instead of ≈90 min for a whole-stream CPU decode. `NVENC_DECODE=keyframe`
-(or `TIMELAPSE_SEEK=false`) keeps the single-ffmpeg whole-stream path.
-
-**CPU-only mode** — `TIMELAPSE_CODEC=libx264` (`X264_PRESET=veryfast`, quality = x264 `crf`): the same frame-grab render
-feeds `libx264`. Measured on a 2304×1296 HEVC camera: ≈0.2 CPU-s per encoded frame, so ≈16 CPU-min per 6 h block per
-camera in total, and the files are ~4× smaller than NVENC `constqp` at the same quality number (12 vs ~50 Mbps on the
-tested footage). The container then needs no GPU at all (drop the `deploy.resources` block and `NVIDIA_DRIVER_CAPABILITIES`).
+not — the GRID P4-4Q exposes NVENC but `cuvidCreateDecoder` returns `CUDA_ERROR_NOT_SUPPORTED` — so there (and always in
+the CPU-only mode) the **frame-grab render** (`TIMELAPSE_SEEK=auto`) is used: for every output frame only the HLS segment
+holding it is downloaded and its first IDR decoded (≈0.3–0.7 s per 4MP HEVC frame on one core), the raw frames are piped
+into a single encoder, output is exact CFR. Cost: ≈7–16 CPU-min per 6 h block per camera instead of ≈90 min for a
+whole-stream CPU decode. `NVENC_DECODE=keyframe` (or `TIMELAPSE_SEEK=false`) keeps the single-ffmpeg whole-stream path.
 
 Intel iGPU host:
 

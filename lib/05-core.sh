@@ -130,7 +130,8 @@ detect_hw_encoder() {
     fi
     case "$TIMELAPSE_HW" in
         vaapi) log "🎨 Timelapse encoder: VAAPI ($VAAPI_DEVICE)" ;;
-        nvenc) log "🎨 Timelapse encoder: NVIDIA NVENC, decode mode=${NVENC_DECODE:-seek} ($FFMPEG_NVENC_BIN)" ;;
+        nvenc) log "🎨 Timelapse encoder: NVIDIA NVENC, decode mode=${NVENC_DECODE:-seek} ($FFMPEG_NVENC_BIN)"
+               [ "$want" == "auto" ] && log "INFO: for x600-style timelapses TIMELAPSE_CODEC=libx264 needs no GPU and gives ~1.4x smaller files at equal quality." ;;
         cpu)   if [ "$want" == "libx264" ] || [ "$want" == "cpu" ]; then
                    log "🎨 Timelapse encoder: CPU libx264 (TIMELAPSE_CODEC=$want, no GPU needed)"
                else log "🎨 Timelapse encoder: CPU libx264 (fallback, TIMELAPSE_ALLOW_CPU=true)"; fi ;;
