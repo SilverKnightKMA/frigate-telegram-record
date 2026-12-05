@@ -42,10 +42,24 @@ TEST_REC_DURATION_MIN="${TEST_REC_DURATION_MIN:-1}"
 MODE="${MODE:-record}"
 
 # [Ops] Lock File Definition
-# Purpose: Unique lock per mode allows running 'record' and 'timelapse' in parallel.
+# Purpose: Unique lock per mode allows running 'record' and 'timelapse' in parallel
+# (also used by the all-in-one supervisor: /tmp/app_all.lock).
 LOCK_FILE="/tmp/app_${MODE}.lock"
 
-TEMP_DIR="${TEMP_DIR:-/dev/shm/frigate_clips}"
+# [Ops] Temp directory per mode
+# Purpose: record and timelapse daemons never share a scratch dir (each cleans its own on exit).
+# Default lives in tmpfs (/dev/shm) to avoid disk I/O; point TEMP_DIR at disk when RAM is tight.
+TEMP_DIR_BASE="${TEMP_DIR_BASE:-/dev/shm/frigate_clips}"
+if [ -z "${TEMP_DIR:-}" ]; then
+    if [ "$MODE" == "all" ]; then TEMP_DIR="${TEMP_DIR_BASE}_all"; else TEMP_DIR="${TEMP_DIR_BASE}_${MODE}"; fi
+fi
+
+# [Ops] Keep-file-on-upload-failure
+# Purpose: when Telegram upload fails the rendered/downloaded clip is kept on disk and re-used on the
+# next retry, so a retry costs only the upload instead of a full re-download/re-render.
+KEEP_FAILED_DIR="${KEEP_FAILED_DIR:-$DATA_DIR/keep_failed}"
+KEEP_FAILED_HOURS="${KEEP_FAILED_HOURS:-24}"       # files older than this are purged (0 = keep forever)
+
 LOG_FILE="$DATA_DIR/execution.log"
 DB_FILE="$DATA_DIR/video_history.sqlite"
 
@@ -56,17 +70,26 @@ ALERT_REPEAT="${ALERT_REPEAT:-false}" # Controls if alerts are resent for the sa
 LOOKBACK_HOURS="${LOOKBACK_HOURS:-168}"
 MAX_CONCURRENT_TASKS="${MAX_CONCURRENT_TASKS:-5}" # Limit concurrent background jobs
 PADDING_SEC="${PADDING_SEC:-5}"
-MAX_RETRIES="${MAX_RETRIES:-5}" # Retries for Video Upload
+MAX_RETRIES="${MAX_RETRIES:-5}" # Retries for Video Upload (network errors, 5xx, rate limits)
+SLOT_MAX_RETRIES="${SLOT_MAX_RETRIES:-24}" # Per-slot cap for TELEGRAM failures (0 = unlimited) before a slot is abandoned
+
+# [Ops] Backfill protection
+# Purpose: a fresh/lost DB would otherwise make the service try to back-fill the whole LOOKBACK window
+# (thousands of clips) in one go. 0 = unlimited (legacy behaviour).
+MAX_BACKFILL_SLOTS="${MAX_BACKFILL_SLOTS:-0}"   # max missing slots processed per camera per cycle
+BACKFILL_MAX_AGE_HOURS="${BACKFILL_MAX_AGE_HOURS:-0}" # ignore gaps older than this (0 = unlimited)
 
 # [NEW] Validation & System Tuning
 MIN_FILESIZE_BYTES="${MIN_FILESIZE_BYTES:-1024}" # Minimum valid video size in bytes
 DB_TIMEOUT_MS="${DB_TIMEOUT_MS:-30000}" # SQLite busy timeout in milliseconds
 SCHEDULER_GAP_THRESHOLD_SEC="${SCHEDULER_GAP_THRESHOLD_SEC:-10}" # Min gap size to trigger gap-fill recording
+MIN_TEMP_SPACE_MB="${MIN_TEMP_SPACE_MB:-500}" # Minimum free space required in TEMP_DIR
 
 # [Ops] Healthcheck & Heartbeat Tuning
 # Purpose: Define how often the script updates its status and how lenient the check is.
 # HEARTBEAT_INTERVAL_SEC: Max sleep duration in 'smart_wait' before waking up to touch .heartbeat
-HEARTBEAT_INTERVAL_SEC="${HEARTBEAT_INTERVAL_SEC:-60}" 
+HEARTBEAT_INTERVAL_SEC="${HEARTBEAT_INTERVAL_SEC:-60}"
+HEARTBEAT_TOUCH_SEC="${HEARTBEAT_TOUCH_SEC:-15}" # heartbeat refresh period while waiting on ffmpeg/curl children
 
 # [Ops] Resource Monitoring Limits
 # Purpose: Define thresholds for log rotation and disk space safety checks to prevent system exhaustion.
@@ -91,11 +114,49 @@ TIMELAPSE_STRICT_RETRY="${TIMELAPSE_STRICT_RETRY:-false}"
 
 # [NEW] Timelapse Advanced Tuning
 TIMELAPSE_MIN_DURATION_SEC="${TIMELAPSE_MIN_DURATION_SEC:-60}" # Smart Skip threshold
-TIMELAPSE_CODEC="${TIMELAPSE_CODEC:-h264_vaapi}" # Encoder codec (e.g., h264_vaapi, hevc_vaapi)
+# TIMELAPSE_CODEC: libx264 (recommended, default in compose) | auto | h264_vaapi
+#   libx264 = CPU-only, no GPU; auto = VAAPI if $VAAPI_DEVICE answers, else CPU only when TIMELAPSE_ALLOW_CPU=true
+#   (rendering never silently falls back to CPU). h264_vaapi = force Intel iGPU.
+TIMELAPSE_CODEC="${TIMELAPSE_CODEC:-auto}"
+TIMELAPSE_ALLOW_CPU="${TIMELAPSE_ALLOW_CPU:-false}"
 TIMELAPSE_PIXEL_FORMAT="${TIMELAPSE_PIXEL_FORMAT:-nv12}" # Pixel format for scaling filter
+TIMELAPSE_SEEK="${TIMELAPSE_SEEK:-auto}"           # auto|true|false: frame-grab render (1 IDR per output frame) for the CPU mode
+X264_PRESET="${X264_PRESET:-veryfast}"             # libx264 preset for the CPU-only timelapse mode
+TIMELAPSE_CHUNK_TIMEOUT_SEC="${TIMELAPSE_CHUNK_TIMEOUT_SEC:-3600}" # wall-clock cap per 1-h source chunk
+DOWNLOAD_MAX_SEC="${DOWNLOAD_MAX_SEC:-600}"    # Frigate clip.mp4 download timeout
+# Runtime state of encoder detection (set by detect_hw_encoder): vaapi | cpu | none
+TIMELAPSE_HW=""
+TIMELAPSE_FFMPEG_BIN=""
 
 # [NEW] Telegram Tuning
-TELEGRAM_MAX_ALERT_RETRIES="${TELEGRAM_MAX_ALERT_RETRIES:-3}" # Retries for Error Text Alerts
+TELEGRAM_MAX_ALERT_RETRIES="${TELEGRAM_MAX_ALERT_RETRIES:-3}"
+ERROR_CHAT_ID="${ERROR_CHAT_ID:-}"            # chat that receives failure alerts (empty = local log only)
+ERROR_THREAD_ID="${ERROR_THREAD_ID:-}" # Retries for Error Text Alerts
+TELEGRAM_CONNECT_TIMEOUT="${TELEGRAM_CONNECT_TIMEOUT:-20}"     # TCP/TLS connect timeout for API calls
+TELEGRAM_UPLOAD_MAX_SEC="${TELEGRAM_UPLOAD_MAX_SEC:-1800}"     # hard wall-clock cap per sendVideo attempt
+TELEGRAM_RETRY_BACKOFF="${TELEGRAM_RETRY_BACKOFF:-5,15,30,60,120}" # sleep between retries of transient errors
+# When a clip is rejected as too large for the Bot API (413), optionally re-encode a smaller copy with
+# libx264 (CPU!) and send that. Off by default because a local Bot API server accepts up to 2 GB.
+TELEGRAM_TRANSCODE_FALLBACK="${TELEGRAM_TRANSCODE_FALLBACK:-false}"
+TELEGRAM_TRANSCODE_HEIGHT="${TELEGRAM_TRANSCODE_HEIGHT:-720}"   # target height of the smaller copy
+TELEGRAM_TRANSCODE_CRF="${TELEGRAM_TRANSCODE_CRF:-28}"
+TELEGRAM_TRANSCODE_MAX_SEC="${TELEGRAM_TRANSCODE_MAX_SEC:-1800}"
+KEEP_FAILED_ON_UPLOAD_FAIL="${KEEP_FAILED_ON_UPLOAD_FAIL:-true}" # keep validated clips for upload-only retries
+
+# Runtime scratch globals (set by the pipelines, read by callers)
+_dl_error=""
+_telegram_fail_type=""
+_telegram_error=""
+RENDER_ARGS=()
+_pipe_did_work=0
+_seek_ok=0; _seek_missing=0
+_window_launched=0
+
+# [NEW] Web dashboard (used by MODE=all)
+WEB_HOST="${WEB_HOST:-0.0.0.0}"
+WEB_PORT="${WEB_PORT:-8080}"
+WEB_THREADS="${WEB_THREADS:-8}"
+WEB_TOKEN="${WEB_TOKEN:-}" # optional shared secret: dashboard requires ?token=..., X-Auth-Token or cookie
 
 # [NEW] Crash / Retry Tuning
 # CRASH_MAX_RETRIES: Maximum retry attempts for CRASH_PARTIAL.

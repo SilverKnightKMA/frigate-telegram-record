@@ -1,47 +1,46 @@
-version: '3.8'
+# ==============================================================================
+# All-in-one deployment (recommended since v1.3): ONE container runs
+#   - record daemon    (Frigate clips → Telegram, every REC_DURATION_MIN; no transcoding)
+#   - timelapse daemon (CPU-only libx264 by default — no GPU needed, see TIMELAPSE_CODEC)
+#   - web dashboard    (waitress, http://<host>:8888, optional WEB_TOKEN)
+# The legacy 3-container layout is still available in docker-compose.legacy.yml.
+# ==============================================================================
 services:
-  frigate-telegram-record:
-    image: ghcr.io/silverknightkma/frigate-telegram-record:v1.2.3
-    container_name: frigate-telegram-record
+  frigate-telegram:
+    image: ghcr.io/silverknightkma/frigate-telegram-record:dev
+    container_name: frigate-telegram
     restart: unless-stopped
-    tmpfs:
-      - /dev/shm:rw,size=512m
+    stop_grace_period: 30s
+    # --- Timelapse is CPU-only by default (TIMELAPSE_CODEC=libx264): no GPU, no device mapping. For an Intel iGPU
+    #     host VAAPI is optional: uncomment, set TIMELAPSE_CODEC=h264_vaapi + VAAPI_DEVICE=/dev/dri/renderD128.
+    #     NVIDIA NVENC is not supported by this image (see README).
+    # devices:
+    #   - /dev/dri/renderD128:/dev/dri/renderD128
+    # Scratch space for downloads/renders. tmpfs keeps it off disk; size it for
+    # MAX_CONCURRENT_TASKS × clip size (+ ~500 MB per timelapse). Point TEMP_DIR at disk if RAM is tight.
+    shm_size: 3g
     volumes:
       - ./data:/app/data
       - /etc/localtime:/etc/localtime:ro
-    environment:
-      - BOT_TOKEN=your_telegram_bot_token_here
-      - CAMERAS=Readable_name|camera_id|thread_id|chat_id;Backyard|backyard|23|-100xxxxxxx
-      - ERROR_CHAT_ID=-100xxxxxxx
-      - FRIGATE_HOST=http://192.168.1.x:5000
-
-  frigate-telegram-timelapse:
-    image: ghcr.io/silverknightkma/frigate-telegram-record:v1.2.3
-    container_name: frigate-telegram-timelapse
-    restart: unless-stopped
-    tmpfs:
-      - /dev/shm:rw,size=1G
-    devices:
-      - /dev/dri/renderD128:/dev/dri/renderD128
-    volumes:
-      - ./data:/app/data
-      - /etc/localtime:/etc/localtime:ro
-    environment:
-      - MODE=timelapse
-      - BOT_TOKEN=your_telegram_bot_token_here
-      - CAMERAS=Readable_name|camera_id|thread_id|chat_id;Backyard|backyard|23|-100xxxxxxx
-      - ERROR_CHAT_ID=-100xxxxxxx
-      - FRIGATE_HOST=http://192.168.1.x:5000
-
-  frigate-web-dashboard:
-    image: ghcr.io/silverknightkma/frigate-telegram-record-web:v1.2.3
-    container_name: frigate-web-dashboard
-    restart: unless-stopped
     ports:
-      - "8080:8080"
-    volumes:
-      - ./data:/app/data:ro
-      - /etc/localtime:/etc/localtime:ro
+      - "8888:8080"
     environment:
-      - DB_FILE=/app/data/video_history.sqlite
+      - MODE=all
+      - TZ=Asia/Ho_Chi_Minh
+      - BOT_TOKEN=${BOT_TOKEN}
+      - CAMERAS=${CAMERAS}
+      - ERROR_CHAT_ID=${ERROR_CHAT_ID}
+      - FRIGATE_HOST=${FRIGATE_HOST:-http://frigate:5000}
+      - TELEGRAM_API_URL=${TELEGRAM_API_URL:-https://api.telegram.org}
+      - TIMELAPSE_CODEC=libx264         # CPU-only, no GPU (recommended). auto | h264_vaapi = Intel VAAPI (needs the /dev/dri mapping above)
+      - X264_PRESET=veryfast
+      - TIMELAPSE_THREAD_ID=${TIMELAPSE_THREAD_ID:-}
+      - TIMELAPSE_HOURS=6
+      - TIMELAPSE_LOOKBACK_HOURS=${TIMELAPSE_LOOKBACK_HOURS:-168}
+      - LOOKBACK_HOURS=${LOOKBACK_HOURS:-168}
+      - MAX_BACKFILL_SLOTS=12           # safety: at most 12 missing slots per camera per cycle (newest first)
+      - BACKFILL_MAX_AGE_HOURS=48       # never try to back-fill gaps older than 2 days
+      - MAX_CONCURRENT_TASKS=3          # each clip lives in RAM (shm) while uploading: ~3 × 110 MB + timelapse parts
       - WEB_PORT=8080
+      - WEB_TOKEN=${WEB_TOKEN:-}        # set to protect the dashboard (login via http://host:8888/login?token=...)
+      - DEBUG=false
