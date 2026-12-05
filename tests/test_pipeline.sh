@@ -136,6 +136,18 @@ BACKFILL_MAX_AGE_HOURS=1 process_camera_batch "Cam A|cam|0|-100123" "$((NOW - 72
 check "old window → nothing back-filled" 0 "$(frigate_gets)"
 check "summary line" 1 "$(grep -c "Check complete (0 pipeline(s) run)" "$WORK/batch2.out")"
 
+echo "== 8. timelapse, CPU-only mode: libx264 + frame-grab render from the mock VOD (no GPU)"
+TIMELAPSE_CODEC=libx264 detect_hw_encoder > "$WORK/detect.out" 2>&1
+check "encoder resolved (no GPU needed)" cpu "$TIMELAPSE_HW"
+TIMELAPSE_SPEED=600 TIMELAPSE_FPS=30 TIMELAPSE_QUALITY=24
+generate_timelapse_video cam "$S1" $(( S1 + 600 )) "$WORK/tl.mp4" > "$WORK/tl.out" 2>&1; tl_rc=$?
+check "render rc" 0 "$tl_rc"
+check "frames (600 s / 600x speed × 30 fps = 30)" 30 "$(ffprobe -v error -select_streams v:0 -show_entries stream=nb_frames -of csv=p=0 "$WORK/tl.mp4" 2>/dev/null)"
+check "codec h264 (libx264)" h264 "$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of csv=p=0 "$WORK/tl.mp4" 2>/dev/null)"
+check "resolution kept (320x240)" 320x240 "$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=s=x:p=0 "$WORK/tl.mp4" 2>/dev/null)"
+check "frame-grab path used" 1 "$(grep -c "frame grab: frames=" "$WORK/tl.out")"
+unset TIMELAPSE_SPEED TIMELAPSE_FPS TIMELAPSE_QUALITY
+
 echo
 echo "passed: $PASS, failed: $FAIL"
 [ "$FAIL" -eq 0 ]

@@ -131,7 +131,9 @@ detect_hw_encoder() {
     case "$TIMELAPSE_HW" in
         vaapi) log "🎨 Timelapse encoder: VAAPI ($VAAPI_DEVICE)" ;;
         nvenc) log "🎨 Timelapse encoder: NVIDIA NVENC, decode mode=${NVENC_DECODE:-seek} ($FFMPEG_NVENC_BIN)" ;;
-        cpu)   log "🎨 Timelapse encoder: CPU libx264 (TIMELAPSE_ALLOW_CPU=true)" ;;
+        cpu)   if [ "$want" == "libx264" ] || [ "$want" == "cpu" ]; then
+                   log "🎨 Timelapse encoder: CPU libx264 (TIMELAPSE_CODEC=$want, no GPU needed)"
+               else log "🎨 Timelapse encoder: CPU libx264 (fallback, TIMELAPSE_ALLOW_CPU=true)"; fi ;;
         none)  log "CRITICAL: No hardware encoder available (VAAPI device '$VAAPI_DEVICE' and NVENC binary '$FFMPEG_NVENC_BIN' both unusable) and TIMELAPSE_ALLOW_CPU=false. Timelapse rendering is DISABLED." ;;
     esac
     return 0

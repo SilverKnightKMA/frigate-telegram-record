@@ -159,8 +159,9 @@ REC_DURATION_MIN=15  # Send 15-minute clips
 
 ### Timelapse Mode
 
-Creates time-compressed videos from HLS streams. Hardware encoded only by default (`TIMELAPSE_CODEC=auto`:
-VAAPI on Intel iGPU, NVENC on NVIDIA; CPU `libx264` only with `TIMELAPSE_ALLOW_CPU=true`).
+Creates time-compressed videos from HLS streams. Hardware encoded by default (`TIMELAPSE_CODEC=auto`:
+VAAPI on Intel iGPU, NVENC on NVIDIA); `TIMELAPSE_CODEC=libx264` is a fully CPU-only mode that needs **no GPU**
+(see "CPU-only mode" below).
 
 ```bash
 MODE=timelapse
@@ -250,10 +251,20 @@ Timelapse rendering is **hardware-only by default** (`TIMELAPSE_ALLOW_CPU=false`
 | Host | `TIMELAPSE_CODEC=auto` picks | Requirements |
 |------|------------------------------|--------------|
 | Intel iGPU (VAAPI) | `h264_vaapi` (same ffmpeg, `--enable-vaapi` + `intel-media-va-driver-non-free`) | map `/dev/dri/renderD128` into the container |
-| NVIDIA (NVENC/NVDEC) | `h264_nvenc` (prebuilt ffmpeg 7.1 + NVENC API 12.1) | GPU reservation in compose (`deploy.resources.reservations.devices`, i.e. `--gpus all`) + `NVIDIA_DRIVER_CAPABILITIES=compute,video,utility`; driver **535** or newer. ffmpeg 8+/headers 13 would need driver 580 — rebuild `docker/ffmpeg-hw.Dockerfile` after a driver upgrade |
-| neither | nothing — timelapse is disabled and logged as `CRITICAL` (record + web keep working) | set `TIMELAPSE_ALLOW_CPU=true` to accept CPU rendering |
+| NVIDIA (NVENC) | `h264_nvenc` (prebuilt ffmpeg 7.1 + NVENC API 12.1) | GPU reservation in compose (`deploy.resources.reservations.devices`, i.e. `--gpus all`) + `NVIDIA_DRIVER_CAPABILITIES=compute,video,utility`; driver **535** or newer. ffmpeg 8+/headers 13 would need driver 580 — rebuild `docker/ffmpeg-hw.Dockerfile` after a driver upgrade |
+| any host (CPU-only) | `libx264` when `TIMELAPSE_CODEC=libx264` (or `TIMELAPSE_ALLOW_CPU=true` as fallback) | nothing — no GPU, no device mapping |
 
-NVIDIA path details: NVDEC (`hevc_cuvid`/`h264_cuvid`) decodes **and** resizes on the GPU (`-resize`), timestamps are compressed with `setpts`, frames go straight into `h264_nvenc` — no system-memory copies, no CPU scaling.
+Decode side (`NVENC_DECODE=auto`): NVDEC (`h264_cuvid`/`hevc_cuvid`) is used when the GPU has it. Many vGPU profiles do
+not — the GRID P4-4Q exposes NVENC but `cuvidCreateDecoder` returns `CUDA_ERROR_NOT_SUPPORTED` — so the default there is the
+**frame-grab render** (`TIMELAPSE_SEEK=auto`): for every output frame only the HLS segment holding it is downloaded and its
+first IDR decoded (≈0.7 s per 4MP HEVC frame on one core), the raw frames are piped into a single encoder, output is exact CFR.
+Cost: ≈13–16 CPU-min per 6 h block per camera instead of ≈90 min for a whole-stream CPU decode. `NVENC_DECODE=keyframe`
+(or `TIMELAPSE_SEEK=false`) keeps the single-ffmpeg whole-stream path.
+
+**CPU-only mode** — `TIMELAPSE_CODEC=libx264` (`X264_PRESET=veryfast`, quality = x264 `crf`): the same frame-grab render
+feeds `libx264`. Measured on a 2304×1296 HEVC camera: ≈0.2 CPU-s per encoded frame, so ≈16 CPU-min per 6 h block per
+camera in total, and the files are ~4× smaller than NVENC `constqp` at the same quality number (12 vs ~50 Mbps on the
+tested footage). The container then needs no GPU at all (drop the `deploy.resources` block and `NVIDIA_DRIVER_CAPABILITIES`).
 
 Intel iGPU host:
 

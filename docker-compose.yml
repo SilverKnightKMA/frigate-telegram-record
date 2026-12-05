@@ -40,7 +40,7 @@ services:
       - ERROR_CHAT_ID=${ERROR_CHAT_ID}
       - FRIGATE_HOST=${FRIGATE_HOST:-http://frigate:5000}
       - TELEGRAM_API_URL=${TELEGRAM_API_URL:-https://api.telegram.org}
-      - TIMELAPSE_CODEC=auto            # auto | h264_vaapi | h264_nvenc | libx264
+      - TIMELAPSE_CODEC=auto            # auto | h264_nvenc | h264_vaapi | libx264 (CPU-only: no GPU needed, ~4x smaller files, ≈16 CPU-min per 6 h block)
       - TIMELAPSE_ALLOW_CPU=false       # never silently render on CPU
       - TIMELAPSE_THREAD_ID=${TIMELAPSE_THREAD_ID:-}
       - TIMELAPSE_HOURS=6

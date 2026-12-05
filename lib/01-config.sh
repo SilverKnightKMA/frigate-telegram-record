@@ -123,6 +123,8 @@ TIMELAPSE_PIXEL_FORMAT="${TIMELAPSE_PIXEL_FORMAT:-nv12}" # Pixel format for scal
 # ffmpeg binary that carries NVENC/NVDEC (built in the Dockerfile since Alpine's ffmpeg has no nvenc)
 FFMPEG_NVENC_BIN="${FFMPEG_NVENC_BIN:-/usr/local/bin/ffmpeg-nvenc}"
 NVENC_PRESET="${NVENC_PRESET:-p4}"
+TIMELAPSE_SEEK="${TIMELAPSE_SEEK:-auto}"           # auto|true|false: frame-grab render (1 IDR per output frame) for CPU-decoded timelapses
+X264_PRESET="${X264_PRESET:-veryfast}"             # libx264 preset for the CPU-only timelapse mode
 NVENC_DECODE="${NVENC_DECODE:-auto}"              # auto|cuvid|cuda|seek|keyframe (resolved by _hw_test_nvenc)
 X264_CRF="${X264_CRF:-23}"                     # libx264 CRF, only used with TIMELAPSE_ALLOW_CPU=true
 TIMELAPSE_CHUNK_TIMEOUT_SEC="${TIMELAPSE_CHUNK_TIMEOUT_SEC:-3600}" # wall-clock cap per 1-h source chunk

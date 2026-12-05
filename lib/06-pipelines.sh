@@ -302,15 +302,40 @@ _pick_cuvid_decoder() {
     esac
 }
 
-# Frame-grab render for GPUs with NVENC but no NVDEC (e.g. GRID P4-4Q vGPUs). Decoding a whole chunk on the
+# True when the frame-grab render should be used (TIMELAPSE_SEEK=auto|true|false): whenever frames are decoded on the
+# CPU - NVENC without NVDEC, or the CPU-only libx264 mode - because decoding only 1 IDR per output frame is far cheaper
+# than decoding the whole stream. Explicit NVENC_DECODE=keyframe or TIMELAPSE_SEEK=false keeps the single-ffmpeg path.
+seek_mode_enabled() {
+    [ "${TIMELAPSE_SEEK:-auto}" == "false" ] && return 1
+    case "$TIMELAPSE_HW" in nvenc|cpu) ;; *) return 1 ;; esac
+    [ "${TIMELAPSE_SEEK:-auto}" == "true" ] && return 0
+    if [ "$TIMELAPSE_HW" == "nvenc" ]; then
+        [ "${NVENC_DECODE:-seek}" == "seek" ]
+    else
+        return 0
+    fi
+}
+
+# Frame-grab render for GPUs with NVENC but no NVDEC (e.g. GRID P4-4Q vGPUs) and for the CPU-only libx264 mode. Decoding a whole chunk on the
 # CPU costs ~0.3 s per 4MP HEVC IDR (GOP 2 s → ~90 min per 6 h block), so instead only the HLS segment holding
 # each output frame is downloaded and its FIRST IDR decoded (≈0.5 s/frame → ≈10 min per 6 h block), piping raw
 # frames into ONE NVENC encoder. Output is exact CFR: frame k = source time k*speed/fps (no GOP jitter).
 # Missing recordings repeat the previous frame (keeps the timing). Globals: _seek_ok, _seek_missing.
 render_chunk_seek() {
     local url="$1" out="$2" w="$3" h="$4" dur="$5"
-    local bin="$FFMPEG_NVENC_BIN" base="${url%/index.m3u8}"
+    local bin base="${url%/index.m3u8}"
     local fps="$TIMELAPSE_FPS" speed="$TIMELAPSE_SPEED"
+    local -a enc
+    if [ "$TIMELAPSE_HW" == "nvenc" ]; then
+        bin="$FFMPEG_NVENC_BIN"
+        enc=(-c:v h264_nvenc -preset "${NVENC_PRESET:-p4}" -tune hq -rc constqp -qp "$TIMELAPSE_QUALITY" -bf 0 -g $(( fps * 2 )) -an)
+    else
+        # CPU-only: libx264 on the few grabbed frames (≈0.2 CPU-s per 4MP frame at veryfast, ~4x smaller
+        # files than NVENC constqp at the same nominal quality) - a timelapse does not need a GPU encoder
+        bin="${TIMELAPSE_FFMPEG_BIN:-ffmpeg}"
+        enc=(-c:v libx264 -preset "${X264_PRESET:-veryfast}" -crf "$TIMELAPSE_QUALITY" -pix_fmt yuv420p
+             -g $(( fps * 2 )) -an)
+    fi
     local frame_bytes=$(( w * h * 3 / 2 ))
     local nframes=$(( dur * fps / speed ))
     local dir
@@ -332,8 +357,7 @@ render_chunk_seek() {
     local fifo="$dir/fifo"
     mkfifo "$fifo"
     nice -n 10 "$bin" -hide_banner -loglevel error -y -f rawvideo -pix_fmt nv12 -s "${w}x${h}" -r "$fps" -i "$fifo" \
-        -c:v h264_nvenc -preset "${NVENC_PRESET:-p4}" -tune hq -rc constqp -qp "$TIMELAPSE_QUALITY" -bf 0 -g $(( fps * 2 )) \
-        -an "$out" &
+        "${enc[@]}" "$out" &
     local enc_pid=$!
     exec 7>"$fifo" || { rm -rf "$dir"; return 1; }
     local k t seg n="" last=""
@@ -361,7 +385,7 @@ render_chunk_seek() {
     local rc=0
     wait "$enc_pid" || rc=$?
     rm -rf "$dir"
-    log_debug "[seek] frames grabbed=$_seek_ok repeated(gaps)=$_seek_missing encoder_rc=$rc"
+    echo "$_seek_ok $_seek_missing $rc" > "$out.seekstat"   # read by the parent (this runs in a subshell)
     [ "$rc" -eq 0 ] && [ "$_seek_ok" -gt 0 ]
 }
 
@@ -512,12 +536,18 @@ generate_timelapse_video() {
 
         # Run in the background so the Docker heartbeat keeps beating during long renders
         touch_heartbeat
-        if [ "$TIMELAPSE_HW" == "nvenc" ] && [ "${NVENC_DECODE:-seek}" == "seek" ]; then
-            # NVENC without NVDEC: frame-grab render (1 segment + 1 IDR per output frame)
+        if seek_mode_enabled; then
+            # frames decoded on the CPU: frame-grab render (1 segment + 1 IDR per output frame)
             ( render_chunk_seek "$url" "$chunk_file" "$hw_w" "$hw_h" $(( current_target - cursor )) ) >> "$ffmpeg_log" 2>&1 &
             local ff_pid=$!
             wait_with_heartbeat "$ff_pid"
             local exit_code=$?
+            if [ -f "$chunk_file.seekstat" ]; then
+                local grab_ok grab_missing
+                read -r grab_ok grab_missing _ < "$chunk_file.seekstat"
+                rm -f "$chunk_file.seekstat"
+                log "INFO: [$camera_name] chunk $count frame grab: frames=$grab_ok repeated(gaps)=$grab_missing"
+            fi
         else
             nice -n 10 timeout "${TIMELAPSE_CHUNK_TIMEOUT_SEC:-3600}" "$TIMELAPSE_FFMPEG_BIN" -y -v warning \
                 "${RENDER_ARGS[@]}" >> "$ffmpeg_log" 2>&1 &
