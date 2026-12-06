@@ -123,7 +123,21 @@ TIMELAPSE_PIXEL_FORMAT="${TIMELAPSE_PIXEL_FORMAT:-nv12}" # Pixel format for scal
 TIMELAPSE_SEEK="${TIMELAPSE_SEEK:-auto}"           # auto|true|false: frame-grab render (1 IDR per output frame) for the CPU mode
 X264_PRESET="${X264_PRESET:-veryfast}"             # libx264 preset for the CPU-only timelapse mode
 TIMELAPSE_CHUNK_TIMEOUT_SEC="${TIMELAPSE_CHUNK_TIMEOUT_SEC:-3600}" # wall-clock cap per 1-h source chunk
-DOWNLOAD_MAX_SEC="${DOWNLOAD_MAX_SEC:-600}"    # Frigate clip.mp4 download timeout
+DOWNLOAD_MAX_SEC="${DOWNLOAD_MAX_SEC:-600}"    # clip download timeout (Frigate clip.mp4 export or local segment concat)
+
+# [NEW] Recording source for the record pipeline (clips sent to Telegram)
+#   auto    (default) read Frigate's recording segments directly from RECORDINGS_DIR when that path is mounted,
+#           otherwise fall back to Frigate's /api/<cam>/start/<ts>/end/<ts>/clip.mp4 export.
+#   disk    recording segments only (fail if RECORDINGS_DIR is missing).
+#   frigate Frigate's clip.mp4 export only (legacy path; hangs on Frigate 0.18.3 for cameras whose audio starved).
+# Why: Frigate 0.18 exports with ffmpeg 8 and hangs on segments with a starved AAC track (go2rtc long-session audio
+# fade); the segments themselves concat fine with the bundled ffmpeg. Mount the storage read-only:
+#   - <frigate-storage>/recordings:/media/frigate/recordings:ro
+RECORD_SOURCE="${RECORD_SOURCE:-auto}"
+RECORDINGS_DIR="${RECORDINGS_DIR:-/media/frigate/recordings}"
+RECORDINGS_TZ="${RECORDINGS_TZ:-UTC}"             # timezone of Frigate's recordings/<date>/<hour> dirs (= Frigate container TZ)
+RECORD_AUDIO="${RECORD_AUDIO:-auto}"              # auto = keep audio only when the track is healthy | keep | drop
+RECORD_AUDIO_BITRATE="${RECORD_AUDIO_BITRATE:-64k}"
 # Runtime state of encoder detection (set by detect_hw_encoder): vaapi | cpu | none
 TIMELAPSE_HW=""
 TIMELAPSE_FFMPEG_BIN=""

@@ -12,12 +12,131 @@
 #  retry only re-uploads instead of re-downloading / re-rendering.
 # ==============================================================================
 
+# --- Recording source: Frigate's recording segments on disk -------------------------------------------
+# RECORD_SOURCE=auto|disk|frigate (see 01-config.sh). The disk path concatenates the segments Frigate already wrote
+# (<RECORDINGS_DIR>/<date>/<hour>/<cam>/<MM.SS>.mp4, 10 s each) with the bundled ffmpeg instead of asking Frigate's
+# clip.mp4 export (ffmpeg 8, hangs on starved audio tracks). Video is copied, audio is re-encoded to AAC when the
+# track is healthy and dropped when it is not: go2rtc's long-session audio fade leaves a segment with ONE AAC packet
+# at a huge negative pts, which breaks every muxer that trusts its timestamps.
+record_source_mode() {
+    case "${RECORD_SOURCE:-auto}" in
+        disk) echo disk ;;
+        frigate|clip) echo frigate ;;
+        *) if [ -d "$RECORDINGS_DIR" ]; then echo disk; else echo frigate; fi ;;
+    esac
+}
+
+# build_recordings_playlist <src> <start_ts> <end_ts> <listfile> → prints the number of segments in the list.
+# ffmpeg concat format; the first/last entries get inpoint/outpoint so the clip matches the window like Frigate's export.
+build_recordings_playlist() {
+    local src="$1" start_ts="$2" end_ts="$3" list="$4"
+    local margin=12 h dir f mm ss nominal n=0
+    local -a files=() nominals=()
+    local h0=$(( (start_ts - margin) / 3600 * 3600 )) h1=$(( end_ts / 3600 * 3600 ))
+    for (( h = h0; h <= h1; h += 3600 )); do
+        dir="$RECORDINGS_DIR/$(TZ="$RECORDINGS_TZ" date -d "@$h" '+%Y-%m-%d/%H')"
+        [ -d "$dir/$src" ] || continue
+        for f in "$dir/$src/"[0-9][0-9].[0-9][0-9].mp4; do      # glob expands sorted
+            [ -f "$f" ] || continue
+            f=${f##*/}
+            mm=$((10#${f:0:2})); ss=$((10#${f:3:2}))
+            nominal=$(( h + mm * 60 + ss ))
+            (( nominal + margin <= start_ts || nominal >= end_ts )) && continue
+            files+=("$dir/$src/$f"); nominals+=("$nominal")
+        done
+    done
+    n=${#files[@]}
+    : > "$list"
+    (( n )) || { echo 0; return; }
+    # inpoint/outpoint trim the window like Frigate's own export (with -c copy the cut lands on the next keyframe/packet)
+    {
+        for (( i = 0; i < n; i++ )); do
+            echo "file '${files[$i]}'"
+            (( i == 0 && nominals[$i] < start_ts )) && echo "inpoint $(( start_ts - nominals[$i] ))"
+            (( i == n - 1 )) && echo "outpoint $(( end_ts - nominals[$i] ))"
+        done
+    } > "$list"
+    echo "$n"
+}
+
+# audio_track_healthy <segment> → 0 when the file has an audio track that is usable (≥5 packets, first pts > -1 s)
+audio_track_healthy() {
+    local out n first
+    # csv=p=0 occasionally carries a trailing comma on a line → strip it; "N/A" pts → not usable
+    out=$(nice -n 10 ffprobe -v error -select_streams a:0 -show_entries packet=pts_time -of csv=p=0 "$1" 2>/dev/null | tr -d ',' | grep -v '^$') || return 1
+    [ -n "$out" ] || return 1
+    n=$(printf '%s\n' "$out" | wc -l)
+    first=$(printf '%s\n' "$out" | head -n 1)
+    [ "$n" -ge 5 ] && [[ "$first" =~ ^-?[0-9]+(\.[0-9]+)?$ ]] && awk -v p="$first" 'BEGIN { exit !(p > -1.0) }'
+}
+
+# download_clip_disk <src> <start_ts> <end_ts> <filepath> → prints 200 | 404 (no segments) | 408 (timeout) | 000 (error)
+download_clip_disk() {
+    local src="$1" start_ts="$2" end_ts="$3" filepath="$4"
+    local dl_start=$(( start_ts - PADDING_SEC )) dl_end=$(( end_ts + PADDING_SEC ))
+    local list="${TEMP_DIR}/concat_${src}_${start_ts}_${end_ts}.txt"
+    local flog="${TEMP_DIR}/concat_${src}_${start_ts}_${end_ts}.log"
+    local n rc f healthy=1
+    local -a amap=(-an) probe
+
+    n=$(build_recordings_playlist "$src" "$dl_start" "$dl_end" "$list")
+    log_debug "[$src] Recordings source: $RECORDINGS_DIR ($n segments for $(date -d @$dl_start '+%H:%M:%S')-$(date -d @$dl_end '+%H:%M:%S'))"
+    if [ "${n:-0}" -eq 0 ]; then
+        log "[$src] ⚠️ No recording segments found in $RECORDINGS_DIR for this window"
+        _dl_error="no segments in $RECORDINGS_DIR"
+        rm -f "$list"
+        echo "404"
+        return
+    fi
+
+    # Audio: only when RECORD_AUDIO != drop and the track is healthy in the first and a middle segment
+    if [ "${RECORD_AUDIO:-auto}" != "drop" ]; then
+        mapfile -t probe < <(sed -n "s/^file '\(.*\)'$/\1/p" "$list" | awk -v m=$(( n / 2 + 1 )) 'NR==1 || NR==m')
+        for f in "${probe[@]}"; do
+            audio_track_healthy "$f" || healthy=0
+        done
+        if [ $healthy -eq 1 ]; then
+            amap=(-c:a aac -b:a "${RECORD_AUDIO_BITRATE:-64k}" -af aresample=async=1:first_pts=0)
+        elif [ "${RECORD_AUDIO:-auto}" == "keep" ]; then
+            amap=(-c:a copy)
+        else
+            log "[$src] 🔇 Audio track missing/starved in the recordings → exporting video only"
+        fi
+    fi
+
+    nice -n 10 timeout "${DOWNLOAD_MAX_SEC:-600}" ffmpeg -y -hide_banner -loglevel error -protocol_whitelist pipe,file \
+        -f concat -safe 0 -i "$list" -c:v copy "${amap[@]}" -movflags +faststart -f mp4 "$filepath" > "$flog" 2>&1
+    rc=$?
+    rm -f "$list"
+    if [ $rc -eq 0 ] && [ -s "$filepath" ]; then
+        _dl_error=""
+        rm -f "$flog"
+        echo "200"
+        return
+    fi
+    _dl_error="ffmpeg exit $rc"
+    rm -f "$filepath"
+    if [ $rc -eq 124 ]; then
+        log "[$src] ⚠️ Export from recording segments timed out after ${DOWNLOAD_MAX_SEC:-600}s"
+        echo "408"
+    else
+        log "[$src] ⚠️ Export from recording segments failed (ffmpeg exit $rc): $(tail -n 2 "$flog" 2>/dev/null | tr '\n' ' ')"
+        echo "000"
+    fi
+    rm -f "$flog"
+}
+
 # Downloads clip from Frigate API with padding. Prints the HTTP status code (408 = timeout, 000 = network error)
 download_clip() {
     local src="$1"
     local start_ts="$2"
     local end_ts="$3"
     local filepath="$4"
+
+    if [ "$(record_source_mode)" == "disk" ]; then
+        download_clip_disk "$src" "$start_ts" "$end_ts" "$filepath"
+        return
+    fi
 
     local dl_start_ts=$(( start_ts - PADDING_SEC ))
     local dl_end_ts=$(( end_ts + PADDING_SEC ))
@@ -130,7 +249,11 @@ execute_clip_pipeline() {
     fi
 
     if [ $reused_kept -eq 0 ]; then
-        # === OPTIMIZATION: Check Remote Size Before Download ===
+        # === OPTIMIZATION: Check Remote Size Before Download (Frigate clip.mp4 export only) ===
+        # The disk source muxes the segments straight into TEMP_DIR, there is no Content-Length to compare.
+        if [ "$(record_source_mode)" == "disk" ]; then
+            log_debug "[$src] Pre-check skipped: local recording segments ($RECORDINGS_DIR)"
+        else
         # Attempt to get Content-Length via HEAD request. Added -L to follow redirects.
         # [Ops] Added Timeout to HEAD request
         local header_dump=$(curl -sI -L --connect-timeout 10 --max-time 10 "$url")
@@ -158,6 +281,7 @@ execute_clip_pipeline() {
             fi
         fi
         # =======================================================
+        fi
 
         log_debug "[$src] File path: $filepath"
 

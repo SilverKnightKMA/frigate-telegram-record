@@ -157,6 +157,14 @@ MODE=record
 REC_DURATION_MIN=15  # Send 15-minute clips
 ```
 
+**Where the clips come from** (`RECORD_SOURCE`): when Frigate's recordings folder is mounted read-only
+(`- <frigate-storage>/recordings:/media/frigate/recordings:ro`) the default `auto` concatenates Frigate's own
+10 s segments with the bundled ffmpeg (`-c:v copy`, audio re-encoded to AAC) — a 15 min clip takes 5–15 s and
+works for every camera. Without the mount it falls back to Frigate's `clip.mp4` export, which on Frigate 0.18.3
+hangs for cameras whose audio track starved (the go2rtc long-session audio fade leaves a segment with one AAC packet
+at a huge negative pts). `RECORD_AUDIO=auto` keeps audio only when the track is healthy, `keep` always copies it,
+`drop` never does. `RECORDINGS_TZ` must match the Frigate container's `TZ` (its `recordings/<date>/<hour>` naming).
+
 ### Timelapse Mode
 
 Creates time-compressed videos from HLS streams. **CPU-only by default** (`TIMELAPSE_CODEC=libx264`, no GPU, no

@@ -91,6 +91,11 @@ jobs:
       - name: Telegram layer unit tests (mock Bot API)
         run: bash tests/test_telegram.sh
 
+      - name: Pipeline tests (record disk-source concat + end-to-end with mock Frigate/Telegram)
+        run: |
+          bash tests/test_disk_source.sh
+          bash tests/test_pipeline.sh
+
       - name: compose file syntax
         # compose v2 ships with the runner's docker CLI (the docker/compose:alpine-2.29 image tag is gone)
         run: |

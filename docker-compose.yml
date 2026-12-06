@@ -22,6 +22,10 @@ services:
     volumes:
       - ./data:/app/data
       - /etc/localtime:/etc/localtime:ro
+      # Record clips straight from Frigate's recording segments (RECORD_SOURCE=auto picks it up when mounted):
+      # fast, keeps audio, and avoids Frigate 0.18.3's clip.mp4 export hang on cameras with starved audio.
+      # Point at the same folder Frigate mounts as /media/frigate, + /recordings, read-only:
+      # - /mnt/hdd/data/frigate/storage/recordings:/media/frigate/recordings:ro
     ports:
       - "8888:8080"
     environment:
@@ -31,6 +35,10 @@ services:
       - CAMERAS=${CAMERAS}
       - ERROR_CHAT_ID=${ERROR_CHAT_ID}
       - FRIGATE_HOST=${FRIGATE_HOST:-http://frigate:5000}
+      - RECORD_SOURCE=auto             # auto | disk | frigate — see the recordings volume above
+      - RECORDINGS_DIR=/media/frigate/recordings
+      - RECORDINGS_TZ=UTC              # = the Frigate container's TZ (its recordings/<date>/<hour> dirs)
+      - RECORD_AUDIO=auto              # keep audio only when the track is healthy | keep | drop
       - TELEGRAM_API_URL=${TELEGRAM_API_URL:-https://api.telegram.org}
       - TIMELAPSE_CODEC=libx264         # CPU-only, no GPU (recommended). auto | h264_vaapi = Intel VAAPI (needs the /dev/dri mapping above)
       - X264_PRESET=veryfast
