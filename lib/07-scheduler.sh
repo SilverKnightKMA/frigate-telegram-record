@@ -45,7 +45,9 @@ process_time_window() {
                 local gap_start_human=$(date -d @${gap_start} '+%Y-%m-%d %H:%M:%S')
                 local gap_end_human=$(date -d @${gap_end} '+%Y-%m-%d %H:%M:%S')
                 log_debug "[$src] Gap metadata: start_ts=${gap_start} (${gap_start_human}), end_ts=${gap_end} (${gap_end_human}), duration=${gap_duration}s, master_window=${master_start_ts}-${master_end_ts}, run_mode=${run_mode}, tid=${tid}, chat_id=${chat_id}"
+                _pipe_did_work=0
                 execute_clip_pipeline "$cam_name" "$src" "$gap_start" "$gap_end" "$run_mode" "$tid" "$chat_id"
+                [ "${_pipe_did_work:-0}" -eq 1 ] && _window_launched=$(( _window_launched + 1 ))
             fi
         fi
         if [ "$ex_end" -gt "$cursor" ]; then cursor=$ex_end; fi
@@ -62,7 +64,9 @@ process_time_window() {
                         local gap_start_human=$(date -d @${gap_start} '+%Y-%m-%d %H:%M:%S')
                         local gap_end_human=$(date -d @${gap_end} '+%Y-%m-%d %H:%M:%S')
                         log_debug "[$src] Gap metadata: start_ts=${gap_start} (${gap_start_human}), end_ts=${gap_end} (${gap_end_human}), duration=${gap_duration}s, master_window=${master_start_ts}-${master_end_ts}, run_mode=${run_mode}, tid=${tid}, chat_id=${chat_id}"
+                        _pipe_did_work=0
                         execute_clip_pipeline "$cam_name" "$src" "$gap_start" "$gap_end" "$run_mode" "$tid" "$chat_id"
+                        [ "${_pipe_did_work:-0}" -eq 1 ] && _window_launched=$(( _window_launched + 1 ))
                  fi
         fi
 }
@@ -81,18 +85,37 @@ process_camera_batch() {
     else
         local total_slots=$(( (LOOKBACK_HOURS * 60) / duration_min ))
         log "[$src] Checking status..."
+        # [Ops] Backfill protection: newest slots first, stop after MAX_BACKFILL_SLOTS real pipelines,
+        # never touch gaps older than BACKFILL_MAX_AGE_HOURS (0 = unlimited)
+        local launched=0
+        local max_slots=${MAX_BACKFILL_SLOTS:-0}
+        local max_age_sec=$(( ${BACKFILL_MAX_AGE_HOURS:-0} * 3600 ))
+        local now_ts=$(date +%s)
         for (( i=0; i<total_slots; i++ )); do
             # [Ops] Keep-Alive during intensive loops
             # Reason: Checking many slots for history can take time. Touching heartbeat here
             # ensures Docker knows the process is still active and not hung.
-            touch "$DATA_DIR/.heartbeat"
+            touch_heartbeat
 
             local offset=$(( i * duration_sec ))
             local slot_end_ts=$(( master_end_ts - offset ))
             local slot_start_ts=$(( slot_end_ts - duration_sec ))
+
+            if [ "$max_age_sec" -gt 0 ] && [ $(( now_ts - slot_end_ts )) -gt "$max_age_sec" ]; then
+                log_debug "[$src] Slot $(date -d @$slot_start_ts '+%Y-%m-%d %H:%M') older than BACKFILL_MAX_AGE_HOURS=${BACKFILL_MAX_AGE_HOURS}h. Stopping scan."
+                break
+            fi
+
+            _window_launched=0
             process_time_window "$name" "$src" "$slot_start_ts" "$slot_end_ts" "$run_mode" "$tid" "$chat_id"
+            launched=$(( launched + _window_launched ))
+
+            if [ "$max_slots" -gt 0 ] && [ "$launched" -ge "$max_slots" ]; then
+                log "[$src] 🛑 Backfill cap reached ($launched/$max_slots pipelines this cycle, MAX_BACKFILL_SLOTS). Remaining $(( total_slots - i - 1 )) slots continue next cycle."
+                break
+            fi
         done
-        log "[$src] Check complete."
+        log "[$src] Check complete ($launched pipeline(s) run)."
     fi
 }
 
@@ -108,7 +131,7 @@ execute_cycle() {
     for cam_info in "${CAMERA_ARRAY[@]}"; do
         # [Ops] Heartbeat Refresh
         # Reason: Prevents healthcheck timeout if the cycle takes > 5 mins (due to multiple cameras).
-        touch "$DATA_DIR/.heartbeat"
+        touch_heartbeat
 
         cam_info=$(echo "$cam_info" | xargs)
         # Limit background jobs
@@ -134,7 +157,7 @@ execute_timelapse_cycle() {
         # [Ops] Heartbeat Refresh
         # Reason: Timelapse generation is CPU/GPU intensive and slow. Touching heartbeat per camera
         # guarantees the container stays healthy during the long render process.
-        touch "$DATA_DIR/.heartbeat"
+        touch_heartbeat
 
         cam_info=$(echo "$cam_info" | xargs)
         IFS='|' read -r name src tid chat_id <<< "$cam_info"
@@ -152,10 +175,21 @@ execute_timelapse_cycle() {
         
         log "[$src] Checking missing timelapses..."
 
+        # [Ops] Backfill protection (newest first)
+        local launched=0
+        local max_slots=${MAX_BACKFILL_SLOTS:-0}
+        local max_age_sec=$(( ${BACKFILL_MAX_AGE_HOURS:-0} * 3600 ))
+        local now_ts=$(date +%s)
+
         for (( i=0; i<total_slots; i++ )); do
             local offset=$(( i * duration_sec ))
             local slot_end_ts=$(( master_end_ts - offset ))
             local slot_start_ts=$(( slot_end_ts - duration_sec ))
+
+            if [ "$max_age_sec" -gt 0 ] && [ $(( now_ts - slot_end_ts )) -gt "$max_age_sec" ]; then
+                log_debug "[$src] Slot $(date -d @$slot_start_ts '+%Y-%m-%d %H:%M') older than BACKFILL_MAX_AGE_HOURS=${BACKFILL_MAX_AGE_HOURS}h. Stopping scan."
+                break
+            fi
             
             # Check 'events' table for existing timelapse success
             local exists=$(db_count "SELECT count(*) FROM events WHERE camera='$src' AND start_ts=$slot_start_ts AND end_ts=$slot_end_ts AND type='TIMELAPSE' AND status='SUCCESS';")
@@ -167,11 +201,18 @@ execute_timelapse_cycle() {
                 # [Ops] Heartbeat Refresh (Deep)
                 # Reason: If a single timelapse render takes a very long time, we touch heartbeat
                 # right before execution to reset the healthcheck timer.
-                touch "$DATA_DIR/.heartbeat"
+                touch_heartbeat
 
+                _pipe_did_work=0
                 if ! execute_timelapse_pipeline "$name" "$src" "$slot_start_ts" "$slot_end_ts" "timelapse" "$tid" "$chat_id"; then
                     log "[$src] ❌ Failed to process slot. Will retry later."
                     cycle_has_error=1
+                fi
+                [ "${_pipe_did_work:-0}" -eq 1 ] && launched=$(( launched + 1 ))
+
+                if [ "$max_slots" -gt 0 ] && [ "$launched" -ge "$max_slots" ]; then
+                    log "[$src] 🛑 Backfill cap reached ($launched/$max_slots renders this cycle, MAX_BACKFILL_SLOTS). Remaining $(( total_slots - i - 1 )) slots continue next cycle."
+                    break
                 fi
             fi
         done
@@ -193,6 +234,7 @@ run_record_daemon() {
         
         # [Ops] Pre-Flight System Checks
         rotate_log_file
+        cleanup_keep_dir
         if ! check_disk_space; then
             log "⚠️ Pausing cycle due to storage issues. Retrying in 5 minutes..."
             update_service_status "ERROR" "Disk space critical. Paused."
@@ -211,7 +253,7 @@ run_record_daemon() {
         log "🔄 Record Cycle completed in ${cycle_duration}s."
 
         # [Ops] Update Heartbeat
-        touch "$DATA_DIR/.heartbeat"
+        touch_heartbeat
 
         local current_ts=$(date +%s)
         local duration_sec=$((REC_DURATION_MIN * 60))
@@ -244,10 +286,23 @@ run_timelapse_daemon() {
 
         # [Ops] Pre-Flight System Checks
         rotate_log_file
+        cleanup_keep_dir
         if ! check_disk_space; then
             log "⚠️ Pausing timelapse cycle due to storage issues. Retrying in 5 minutes..."
             update_service_status "ERROR" "Disk space critical. Paused."
             smart_wait 300
+            continue
+        fi
+
+        # [Ops] Hardware encoder gate (hardware-only rendering by default, TIMELAPSE_ALLOW_CPU)
+        # Re-detect every loop so a GPU that appears later (vGPU hotplug, container restart policy) is picked up.
+        if [ "$TIMELAPSE_HW" == "none" ]; then
+            detect_hw_encoder
+        fi
+        if [ "$TIMELAPSE_HW" == "none" ]; then
+            log "⛔ Timelapse disabled: no hardware encoder (see TIMELAPSE_CODEC / TIMELAPSE_ALLOW_CPU). Re-checking in 1 hour."
+            update_service_status "ERROR" "No hardware encoder available for timelapse"
+            smart_wait 3600
             continue
         fi
 
@@ -265,7 +320,7 @@ run_timelapse_daemon() {
         log "🔄 Timelapse Cycle completed in ${cycle_duration}s."
 
         # [Ops] Update Heartbeat
-        touch "$DATA_DIR/.heartbeat"
+        touch_heartbeat
 
         # === RETRY LOGIC ===
         if [ $CYCLE_STATUS -ne 0 ]; then
@@ -315,7 +370,11 @@ run_timelapse_daemon() {
         local sleep_m=$(( (final_sleep % 3600) / 60 ))
         local sleep_s=$((final_sleep % 60))
         
-        log "✅ All caught up. Sleeping ${sleep_h}h ${sleep_m}m ${sleep_s}s until next block..."
+        if [ $CYCLE_STATUS -ne 0 ]; then
+            log "⚠️ Some slots failed. Sleeping ${sleep_h}h ${sleep_m}m ${sleep_s}s until next block (failed slots retry next cycle)..."
+        else
+            log "✅ All caught up. Sleeping ${sleep_h}h ${sleep_m}m ${sleep_s}s until next block..."
+        fi
         
         # [Ops] Status Update: Sleeping
         update_service_status "SLEEPING" "Caught up. Waiting ${sleep_h}h ${sleep_m}m"

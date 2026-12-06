@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'app.sh'
+      - 'healthcheck.sh'
       - 'lib/**'
       - 'Dockerfile'
       - 'web/**'
@@ -30,6 +31,7 @@ on:
       - 'web-*.*.*'
     paths:
       - 'app.sh'
+      - 'healthcheck.sh'
       - 'lib/**'
       - 'Dockerfile'
       - 'web/**'
@@ -60,17 +62,53 @@ jobs:
           filters: |
             app:
               - 'app.sh'
+              - 'healthcheck.sh'
               - 'lib/**'
               - 'Dockerfile'
+              - 'docker/**'
               - '.github/workflows/build.yml'
             web:
               - 'web/**'
               - '.github/workflows/build.yml'
 
+  lint:
+    name: Lint (shellcheck, bash -n, py_compile)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: shellcheck
+        run: |
+          docker run --rm -v "$PWD:/mnt" koalaman/shellcheck:stable             -x -S warning -e SC2034,SC2155,SC2086,SC2154,SC2181             app.sh healthcheck.sh lib/*.sh web/run_web.sh
+
+      - name: bash -n (syntax)
+        run: for f in app.sh healthcheck.sh lib/*.sh web/run_web.sh; do bash -n "$f"; done
+
+      - name: Python syntax
+        run: python3 -m py_compile web/web_dashboard.py web/common.py tests/mock_telegram.py
+
+      - name: Telegram layer unit tests (mock Bot API)
+        run: bash tests/test_telegram.sh
+
+      - name: Pipeline tests (record disk-source concat + end-to-end with mock Frigate/Telegram)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg jq sqlite3 netcat-openbsd file >/dev/null
+          bash tests/test_disk_source.sh
+          bash tests/test_pipeline.sh
+
+      - name: compose file syntax
+        # compose v2 ships with the runner's docker CLI (the docker/compose:alpine-2.29 image tag is gone)
+        run: |
+          docker compose version
+          for f in docker-compose.yml docker-compose.legacy.yml; do
+            docker compose -f "$f" config -q
+          done
+
   build-app:
     name: Build Record/Timelapse App
     runs-on: ubuntu-latest
-    needs: changes
+    needs: [changes, lint]
     if: ${{ needs.changes.outputs.app == 'true' || github.event_name == 'release' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.force_build == true) }}
     steps:
       - name: Checkout repository
@@ -125,7 +163,7 @@ jobs:
   build-web:
     name: Build Web Dashboard
     runs-on: ubuntu-latest
-    needs: changes
+    needs: [changes, lint]
     if: ${{ needs.changes.outputs.web == 'true' || github.event_name == 'release' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/web-')) || (github.event_name == 'workflow_dispatch' && inputs.force_build == true) }}
     steps:
       - name: Checkout repository

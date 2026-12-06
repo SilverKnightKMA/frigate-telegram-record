@@ -8,6 +8,61 @@
 # System preparation
 mkdir -p "$DATA_DIR"
 mkdir -p "$TEMP_DIR"
+mkdir -p "$KEEP_FAILED_DIR"
+
+# [Ops] Heartbeat helpers
+# Purpose: each daemon touches a per-mode heartbeat (healthcheck granularity) plus the legacy shared one.
+touch_heartbeat() {
+    touch "$DATA_DIR/.heartbeat" 2>/dev/null
+    if [ -n "${MODE:-}" ]; then touch "$DATA_DIR/.heartbeat_${MODE}" 2>/dev/null; fi
+}
+
+# [Ops] Wait for a background child while keeping the heartbeat fresh
+# Purpose: a single ffmpeg render or curl upload can run longer than the Docker HEALTHCHECK window.
+# Usage: some_command & ; wait_with_heartbeat $! ; rc=$?
+wait_with_heartbeat() {
+    local pid="$1"
+    local period=${HEARTBEAT_TOUCH_SEC:-15}
+    while kill -0 "$pid" 2>/dev/null; do
+        touch_heartbeat
+        # sleep in background so SIGTERM can be trapped immediately
+        sleep "$period" &
+        wait $! 2>/dev/null
+    done
+    wait "$pid"
+}
+
+# [Ops] Purge kept files that are older than KEEP_FAILED_HOURS
+cleanup_keep_dir() {
+    [ -d "$KEEP_FAILED_DIR" ] || return 0
+    if [ "${KEEP_FAILED_HOURS:-0}" -gt 0 ]; then
+        find "$KEEP_FAILED_DIR" -type f -name '*.mp4' -mmin +$(( KEEP_FAILED_HOURS * 60 )) -delete 2>/dev/null
+    fi
+}
+
+# [Ops] Boolean helper: true|yes|1|on (case-insensitive) → return 0
+is_true() {
+    local v="${1:-}"
+    v=$(echo "$v" | tr '[:upper:]' '[:lower:]')
+    case "$v" in true|yes|1|on) return 0 ;; *) return 1 ;; esac
+}
+
+# [Ops] Minimal HTML escaping for Telegram parse_mode=HTML captions
+html_escape() {
+    sed -e 's/&/\&/g' -e 's/</\</g' -e 's/>/\>/g' <<< "$1"
+}
+
+# [Ops] Backoff sleep used by retry loops (list like 5,15,30,60,120)
+sleep_backoff() {
+    local attempt=$1; shift
+    local delays=("$@")
+    local idx=$(( attempt - 1 ))
+    if [ "$idx" -ge "${#delays[@]}" ]; then idx=$(( ${#delays[@]} - 1 )); fi
+    if [ "$idx" -lt 0 ] || [ "${#delays[@]}" -eq 0 ]; then sleep 5; return; fi
+    local d=${delays[$idx]}
+    log_debug "Backoff: sleeping ${d}s"
+    smart_wait "$d"
+}
 
 # [Ops] Enhanced Logging
 # Purpose: Routes CRITICAL/ERROR messages to STDERR for container monitoring systems,
@@ -52,12 +107,11 @@ cleanup_on_exit() {
     # Send SIGTERM to all active background jobs spawned by this shell
     jobs -p | xargs -r kill -SIGTERM
     wait
-    rm -rf "$TEMP_DIR"/*
+    rm -rf "${TEMP_DIR:?}"/*
     rm -f "$LOCK_FILE"
     log "Shutdown complete."
     exit 0
 }
-
 # [Ops] Log Rotation Logic
 # Purpose: Checks the main log file size and rotates it if it exceeds the configured limit 
 # to ensure the file remains manageable and easy to open.
@@ -97,10 +151,10 @@ check_disk_space() {
     # 3. Check Temp Directory Space (Critical for video processing in RAM/tmpfs)
     if [ -d "$TEMP_DIR" ]; then
         local temp_avail_kb=$(df -k "$TEMP_DIR" | tail -n 1 | awk '{print $4}')
-        # Require at least 200MB free for temp processing (Safety margin)
-        if [ "$temp_avail_kb" -lt 204800 ]; then
+        local temp_limit_kb=$(( ${MIN_TEMP_SPACE_MB:-500} * 1024 ))
+        if [ "$temp_avail_kb" -lt "$temp_limit_kb" ]; then
             local temp_avail_mb=$(( temp_avail_kb / 1024 ))
-            log "CRITICAL: Temp space on $TEMP_DIR is critically low! Available: ${temp_avail_mb}MB."
+            log "CRITICAL: Temp space on $TEMP_DIR is critically low! Available: ${temp_avail_mb}MB (Threshold: ${MIN_TEMP_SPACE_MB:-500}MB)."
             return 1
         fi
     fi
@@ -158,11 +212,27 @@ db_count() {
     fi
 }
 
-# Extracts a specific key from a flat JSON string using grep/awk
+# Extracts a numeric value (e.g. message_id) from a Telegram JSON response using jq.
+# Prints an empty string when the key is missing or not a number.
 get_json_value() {
     local json="$1"
     local key="$2"
-    echo "$json" | grep -oE "\"$key\":[0-9]+" | head -n 1 | awk -F':' '{print $2}'
+    # Telegram nests ids under .result ({"ok":true,"result":{"message_id":42}}); other callers pass flat objects.
+    echo "$json" | jq -r --arg k "$key" '
+        (.result[$k] // .[$k] // ([.. | objects | select(has($k)) | .[$k]] | map(select(. != null)) | first)) as $v
+        | if $v == null then empty else ($v | tostring) end' 2>/dev/null | head -n 1
+}
+
+# Extracts a string value from a Telegram JSON response (empty when missing)
+get_json_string() {
+    local json="$1"
+    local path="$2"   # jq path, e.g. .description or .parameters.retry_after
+    echo "$json" | jq -r "($path) // empty" 2>/dev/null | tr -d '\r\n' | head -c 400
+}
+
+# True (0) when the JSON response reports ok:true
+json_is_ok() {
+    echo "$1" | jq -e '.ok == true' >/dev/null 2>&1
 }
 
 # Uses ffprobe to get the exact duration of a video file in seconds

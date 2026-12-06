@@ -3,8 +3,14 @@ config.env
 .env
 config.env.*
 
-# Ignore web dashboard directory (separate build context)
-web/
+# Compose files, docs, CI, tests and build recipes are not needed inside the image
+docker-compose*.yml
+*.md
+.github/
+tests/
+docker/
+__pycache__/
+*.pyc
 
 # Runtime data and caches
 data/
