@@ -93,6 +93,7 @@ jobs:
 
       - name: Pipeline tests (record disk-source concat + end-to-end with mock Frigate/Telegram)
         run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg jq sqlite3 netcat-openbsd file >/dev/null
           bash tests/test_disk_source.sh
           bash tests/test_pipeline.sh
 
